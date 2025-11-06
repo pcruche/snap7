@@ -221,6 +221,8 @@ const int p_i32_BSendTimeout    = 12;
 const int p_i32_BRecvTimeout    = 13;
 const int p_u32_RecoveryTime    = 14;
 const int p_u32_KeepAliveTime   = 15;
+const int p_u16_FrameDropsRead  = 16;
+const int p_u16_FrameDropsWrite = 17;
 
 // Client/Partner Job status 
 const int JobComplete           = 0;

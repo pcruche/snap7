@@ -290,6 +290,8 @@ protected:
     int DataSizeByte(int WordLength);
     int opSize; // last operation size
     int PerformOperation();
+    word FrameDropsRead;
+    word FrameDropsWrite;
 public:
     TS7Buffer opData;
 	TSnap7MicroClient();

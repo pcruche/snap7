@@ -24,6 +24,49 @@
 |  If not, see  http://www.gnu.org/licenses/                                   |
 |=============================================================================*/
 #include "s7_micro_client.h"
+
+static inline int s7_is_bit_ct_tm(int wordLen)
+{
+    return wordLen == S7WLBit || wordLen == S7WLCounter || wordLen == S7WLTimer;
+}
+static inline int s7_address_for(int wordLen, int start)
+{
+    return s7_is_bit_ct_tm(wordLen) ? start : (start * 8);
+}
+static inline void s7_advance_start(int wordLen, int wordSize, int num, int* pstart)
+{
+    if (!pstart) return;
+    *pstart += s7_is_bit_ct_tm(wordLen) ? num : (num * wordSize);
+}
+
+static int s7_is_expected_resp(const PS7ResHeader23 ans, word expected_seq)
+{
+    return (ans->PDUType == PduType_response) && (ans->Sequence == expected_seq);
+}
+
+static int s7_wait_expected_seq(TSnap7MicroClient* self,
+    word expected_seq,
+    PS7ResHeader23 answer,
+    int* drops,
+    int max_drops)
+{
+    int d = 0;
+    if (drops) *drops = 0;
+
+    while (!s7_is_expected_resp(answer, expected_seq) && d < max_drops)
+    {
+        // read next pdu into same buffer
+        int sz = 0;
+        int r = self->isoRecvBuffer(NULL, sz);
+        if (r != 0) return r; // quit on TCP/ISO error
+        ++d;
+    }
+    if (drops) *drops = d;
+    if (!s7_is_expected_resp(answer, expected_seq))
+        return errCliInvalidPlcAnswer;
+    return 0;
+}
+
 //---------------------------------------------------------------------------
 
 TSnap7MicroClient::TSnap7MicroClient()
@@ -40,6 +83,8 @@ TSnap7MicroClient::TSnap7MicroClient()
 	SrcTSap =0x0100;
 	DstTSap =0x0000; // It's filled by connection functions
     ConnectionType = CONNTYPE_PG; // Default connection type
+    FrameDropsRead = 0;  // by default no frame drops
+    FrameDropsWrite = 0; // by default no frame drops
 	memset(&Job,0,sizeof(TSnap7Job));
 }
 //---------------------------------------------------------------------------
@@ -83,9 +128,18 @@ int TSnap7MicroClient::opReadArea()
      Answer    =PS7ResHeader23(&PDU.Payload);
      ResParams =PResFunReadParams(pbyte(Answer)+ResHeaderSize23);
      ResData   =PResFunReadItem(pbyte(ResParams)+sizeof(TResFunReadParams));
+
+    // Request fits in PDU?
+    IsoSize = sizeof(TS7ReqHeader) + RPSize;
+    if (IsoSize > PDULength)
+        return errCliSizeOverPDU;
+
      // Each packet cannot exceed the PDU length (in bytes) negotiated, and moreover
      // we must ensure to transfer a "finite" number of item per PDU
      MaxElements=(PDULength-sizeof(TS7ResHeader23)-sizeof(TResFunReadParams)-4) / WordSize;
+    if (MaxElements <= 0)
+        return errCliSizeOverPDU;
+
      TotElements=Job.Amount;
      Start      =Job.Start;
      Offset     =0;
@@ -101,7 +155,8 @@ int TSnap7MicroClient::opReadArea()
           PDUH_out->P = 0x32;                    // Always 0x32
           PDUH_out->PDUType = PduType_request;   // 0x01
           PDUH_out->AB_EX = 0x0000;              // Always 0x0000
-          PDUH_out->Sequence = GetNextWord();    // AutoInc
+          word expectedSeq = GetNextWord();
+          PDUH_out->Sequence = expectedSeq;    // AutoInc
           PDUH_out->ParLen = SwapWord(RPSize);   // 14 bytes params
           PDUH_out->DataLen = 0x0000;            // No data
 
@@ -118,40 +173,84 @@ int TSnap7MicroClient::opReadArea()
           else
                ReqParams->Items[0].DBNumber = 0x0000;
           // Adjusts the offset
-          if ((Job.WordLen==S7WLBit) || (Job.WordLen==S7WLCounter) || (Job.WordLen==S7WLTimer))
-               Address = Start;
-          else
-               Address = Start*8;
-
+          Address = s7_address_for(Job.WordLen, Start);
           ReqParams->Items[0].Address[2] = Address & 0x000000FF;
           Address = Address >> 8;
           ReqParams->Items[0].Address[1] = Address & 0x000000FF;
           Address = Address >> 8;
           ReqParams->Items[0].Address[0] = Address & 0x000000FF;
 
-          IsoSize = sizeof(TS7ReqHeader)+RPSize;
           Result = isoExchangeBuffer(0,IsoSize);
           // Get Data
           if (Result==0)  // 1St level Iso
           {
-               Size = 0;
+               // Check for expected response; drop stale frames if needed and configured
+               if (!s7_is_expected_resp(Answer, expectedSeq))
+               {
+                   int drops = 0;
+                   Result = s7_wait_expected_seq(this, expectedSeq, Answer, &drops, FrameDropsRead);
+                   if (Result != 0) 
+                      return Result;
+               }
+
+               if (Answer->Error != 0)
+                  return CpuError(SwapWord(Answer->Error));
+               
+               if (SwapWord(Answer->ParLen) < sizeof(TResFunReadParams))
+                  return errCliInvalidPlcAnswer;
+
+               if (ResParams->ItemCount != 1)
+                  return errCliInvalidPlcAnswer;
+
                // Item level error
-                if (ResData->ReturnCode==0xFF) // <-- 0xFF means Result OK
-                {
-                   // Calcs data size in bytes
-                   Size = SwapWord(ResData->DataLength);
-                   // Adjust Size in accord of TransportSize
-                   if ((ResData->TransportSize != TS_ResOctet) && (ResData->TransportSize != TS_ResReal) && (ResData->TransportSize != TS_ResBit))
-                       Size = Size >> 3;
-                   memcpy(Target, &ResData->Data[0], Size);
-                }
-                else
-                     Result = CpuError(ResData->ReturnCode);
-           Offset+=Size;
+               if (ResData->ReturnCode!=0xFF) // <-- 0xFF means Result OK
+                  return CpuError(ResData->ReturnCode);
+                   
+               Size = 0;
+               // Check header / budget
+               const int hdrDataLen = SwapWord(Answer->DataLen);
+               const int pduDataBudgetRaw = PDULength - (int)sizeof(TS7ResHeader23) - (int)sizeof(TResFunReadParams);
+               const int pduDataBudget = pduDataBudgetRaw > 0 ? pduDataBudgetRaw : 0;
+               if (hdrDataLen < 4 || hdrDataLen > pduDataBudget)
+                  return errCliInvalidPlcAnswer;
+
+               // Check length and transport size
+               const int dlen = SwapWord(ResData->DataLength);
+               const int tSize = ResData->TransportSize;
+
+               // Interpret data length in Bytes
+               int bytesFromDlen;
+               if (tSize == TS_ResOctet || tSize == TS_ResReal)
+                  bytesFromDlen = dlen;                 // dlen is already in Bytes
+               else if (tSize == TS_ResBit)
+                  bytesFromDlen = (dlen + 7) >> 3;      // dlen is in bits; round up to full bytes (equals ceil(bits/8))
+               else if ((dlen & 7) != 0)
+                  return errCliInvalidPlcAnswer;        // other:  dlen is in bits; must be multiple of 8
+               else
+                  bytesFromDlen = (dlen >> 3);
+
+               // Bytes available in this response
+               const int availableBytes = hdrDataLen - 4; // RC+TS+Len: 4 Bytes
+               if (availableBytes < 0)
+                  return errCliInvalidPlcAnswer;
+
+               if (bytesFromDlen > availableBytes)
+                   return errCliInvalidPlcAnswer;
+
+               // Bytes expected according to request
+               const int expectedBytes = (int)NumElements * WordSize;
+
+               if (bytesFromDlen != expectedBytes)
+                  return errCliInvalidPlcAnswer;
+
+               if (expectedBytes > 0)
+                  memcpy(Target, &ResData->Data[0], expectedBytes);
+               
+               Offset += expectedBytes;
           };
           //--------------------------------------------------------------------
           TotElements -= NumElements;
-          Start += NumElements*WordSize;
+          s7_advance_start(Job.WordLen, WordSize, NumElements, &Start);
      }
      return Result;
 }
@@ -204,6 +303,9 @@ int TSnap7MicroClient::opWriteArea()
      // Each packet cannot exceed the PDU length (in bytes) negotiated, and moreover
      // we must ensure to transfer a "finite" number of item per PDU
      MaxElements=(PDULength-RHSize) / WordSize;
+     if (MaxElements <= 0)
+        return errCliSizeOverPDU;
+
      TotElements=Job.Amount;
      Start      =Job.Start;
      while ((TotElements>0) && (Result==0))
@@ -217,7 +319,8 @@ int TSnap7MicroClient::opWriteArea()
            PDUH_out->P=0x32;                    // Always 0x32
            PDUH_out->PDUType=PduType_request;   // 0x01
            PDUH_out->AB_EX=0x0000;              // Always 0x0000
-           PDUH_out->Sequence=GetNextWord();    // AutoInc
+           word expectedSeq=GetNextWord();    // AutoInc
+           PDUH_out->Sequence = expectedSeq;
            PDUH_out->ParLen  =SwapWord(RPSize); // 14 bytes params
            PDUH_out->DataLen =SwapWord(Size+4);
 
@@ -235,11 +338,7 @@ int TSnap7MicroClient::opWriteArea()
                ReqParams->Items[0].DBNumber=0x0000;
 
            // Adjusts the offset
-           if ((Job.WordLen==S7WLBit) || (Job.WordLen==S7WLCounter) || (Job.WordLen==S7WLTimer))
-               Address=Start;
-           else
-               Address=Start*8;
-
+           Address = s7_address_for(Job.WordLen, Start);
            ReqParams->Items[0].Address[2]=Address & 0x000000FF;
            Address=Address >> 8;
            ReqParams->Items[0].Address[1]=Address & 0x000000FF;
@@ -274,32 +373,57 @@ int TSnap7MicroClient::opWriteArea()
                ReqData->DataLength=SwapWord(Size*8);
            else
                ReqData->DataLength=SwapWord(Size);
-
+        
+           IsoSize = (int)RHSize + (int)Size;            // header+params+(4 bytes data hdr)+payload
+           if (IsoSize > (int)PDULength)
+              return errCliSizeOverPDU;
+        
            memcpy(Target, Source, Size);
-           IsoSize=RHSize + Size;
            Result=isoExchangeBuffer(0,IsoSize);
 
-           if (Result==0) // 1St check : Iso result
+           if (Result!=0) // 1St check : Iso result
+               return Result;
+               
+           // check for expected response; drop stale frames if needed and configured
+           if ((Answer->PDUType != PduType_response) || (Answer->Sequence != expectedSeq))
            {
-               Result=CpuError(SwapWord(Answer->Error)); // 2nd level global error
-               if (Result==0)
-               {     // 2th check : item error
-                   if (ResParams->Data[0] == 0xFF) // <-- 0xFF means Result OK
-                       Result=0;
-                   else
-                       // Now we check the error : if it's the first part we report the cpu error
-                       // otherwise we warn that the function failed but some data were written
-                       if (First)
-                           Result=CpuError(ResParams->Data[0]);
-                       else
-                           Result=errCliPartialDataWritten;
-               };
-               Offset+=Size;
-           };
-           First=false;
+               int drops = 0;
+               Result = s7_wait_expected_seq(this, expectedSeq, Answer, &drops, FrameDropsWrite);
+               if (Result != 0) return Result;
+           }
 
+           Result=CpuError(SwapWord(Answer->Error)); // 2nd level global error
+           if (Result==0)
+           {
+               const int parLen = SwapWord(Answer->ParLen);
+               if (parLen < (int)sizeof(TResFunWrite))
+                   return errCliInvalidPlcAnswer;
+
+               const int hdrDataLen = SwapWord(Answer->DataLen);
+               const int pduDataBudgetRaw = PDULength - (int)sizeof(TS7ResHeader23) - (int)sizeof(TResFunWrite);
+               const int pduDataBudget = pduDataBudgetRaw > 0 ? pduDataBudgetRaw : 0;
+               // at least 1 byte (return code)
+               if (hdrDataLen < 1 || hdrDataLen > pduDataBudget)
+                   return errCliInvalidPlcAnswer;
+
+               if (ResParams->ItemCount != 1)
+                   return errCliInvalidPlcAnswer;
+                   
+               // 2nd check : item error
+               if (ResParams->Data[0] == 0xFF) // <-- 0xFF means Result OK
+                   Result=0;
+               else
+                   // Now we check the error : if it's the first part we report the cpu error
+                   // otherwise we warn that the function failed but some data were written
+                   if (First)
+                       Result=CpuError(ResParams->Data[0]);
+                   else
+                       Result=errCliPartialDataWritten;
+           };
+           Offset+=Size;
+           First=false;
            TotElements-=NumElements;
-           Start+=(NumElements*WordSize);
+           s7_advance_start(Job.WordLen, WordSize, NumElements, &Start);
      }
      return Result;
 }
@@ -2752,6 +2876,13 @@ int TSnap7MicroClient::SetParam(int ParamNumber, void *pValue)
 	case p_i32_PDURequest:
 		PDURequest=*Pint32_t(pValue);
 		break;
+    case p_u16_FrameDropsRead:
+        FrameDropsRead = *Puint16_t(pValue);
+        break;
+    case p_u16_FrameDropsWrite:
+        FrameDropsWrite = *Puint16_t(pValue);
+        break;
+
 	default: return errCliInvalidParamNumber;
     }
     return 0;
