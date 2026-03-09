@@ -2837,6 +2837,12 @@ int TSnap7MicroClient::GetParam(int ParamNumber, void *pValue)
 	case p_i32_PDURequest:
 		*Pint32_t(pValue)=PDURequest;
 		break;
+    case p_u16_FrameDropsRead:
+        *Puint16_t(pValue)=FrameDropsRead;
+        break;
+    case p_u16_FrameDropsWrite:
+        *Puint16_t(pValue)=FrameDropsWrite;
+        break;
 	default: return errCliInvalidParamNumber;
     }
     return 0;
