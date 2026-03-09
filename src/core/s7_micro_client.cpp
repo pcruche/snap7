@@ -47,12 +47,9 @@ static int s7_is_expected_resp(const PS7ResHeader23 ans, word expected_seq)
 static int s7_wait_expected_seq(TSnap7MicroClient* self,
     word expected_seq,
     PS7ResHeader23 answer,
-    int* drops,
     int max_drops)
 {
     int d = 0;
-    if (drops) *drops = 0;
-
     while (!s7_is_expected_resp(answer, expected_seq) && d < max_drops)
     {
         // read next pdu into same buffer
@@ -61,7 +58,6 @@ static int s7_wait_expected_seq(TSnap7MicroClient* self,
         if (r != 0) return r; // quit on TCP/ISO error
         ++d;
     }
-    if (drops) *drops = d;
     if (!s7_is_expected_resp(answer, expected_seq))
         return errCliInvalidPlcAnswer;
     return 0;
@@ -136,7 +132,7 @@ int TSnap7MicroClient::opReadArea()
 
      // Each packet cannot exceed the PDU length (in bytes) negotiated, and moreover
      // we must ensure to transfer a "finite" number of item per PDU
-     MaxElements=(PDULength-sizeof(TS7ResHeader23)-sizeof(TResFunReadParams)-4) / WordSize;
+     MaxElements=(PDULength-(int)sizeof(TS7ResHeader23)-(int)sizeof(TResFunReadParams)-4) / WordSize;
     if (MaxElements <= 0)
         return errCliSizeOverPDU;
 
@@ -187,9 +183,8 @@ int TSnap7MicroClient::opReadArea()
                // Check for expected response; drop stale frames if needed and configured
                if (!s7_is_expected_resp(Answer, expectedSeq))
                {
-                   int drops = 0;
-                   Result = s7_wait_expected_seq(this, expectedSeq, Answer, &drops, FrameDropsRead);
-                   if (Result != 0) 
+                   Result = s7_wait_expected_seq(this, expectedSeq, Answer, FrameDropsRead);
+                   if (Result != 0)
                       return Result;
                }
 
@@ -385,10 +380,9 @@ int TSnap7MicroClient::opWriteArea()
                return Result;
                
            // check for expected response; drop stale frames if needed and configured
-           if ((Answer->PDUType != PduType_response) || (Answer->Sequence != expectedSeq))
+           if (!s7_is_expected_resp(Answer, expectedSeq))
            {
-               int drops = 0;
-               Result = s7_wait_expected_seq(this, expectedSeq, Answer, &drops, FrameDropsWrite);
+               Result = s7_wait_expected_seq(this, expectedSeq, Answer, FrameDropsWrite);
                if (Result != 0) return Result;
            }
 
@@ -419,8 +413,9 @@ int TSnap7MicroClient::opWriteArea()
                        Result=CpuError(ResParams->Data[0]);
                    else
                        Result=errCliPartialDataWritten;
+               if (Result==0)
+                   Offset+=Size;
            };
-           Offset+=Size;
            First=false;
            TotElements-=NumElements;
            s7_advance_start(Job.WordLen, WordSize, NumElements, &Start);

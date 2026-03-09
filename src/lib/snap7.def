@@ -1,4 +1,3 @@
-LIBRARY SNAP7.DLL
 EXPORTS
   Cli_Create
   Cli_Destroy
