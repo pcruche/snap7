@@ -38,7 +38,7 @@
     <UseDebugLibraries>true</UseDebugLibraries>
     <PlatformToolset>v143</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
-    <EnableASAN>true</EnableASAN>
+    <EnableASAN>false</EnableASAN>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
     <ConfigurationType>DynamicLibrary</ConfigurationType>
@@ -71,22 +71,22 @@
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
-    <LinkIncremental>true</LinkIncremental>
+    <LinkIncremental>false</LinkIncremental>
     <IncludePath>..\..\..\src\core;..\..\..\src\sys;..\..\..\src\lib;$(IncludePath)</IncludePath>
     <OutDir>..\..\bin\Win32\</OutDir>
-    <IntDir>..\..\temp\Win32\</IntDir>
-    <TargetName>snap7</TargetName>
+    <IntDir>..\..\temp\Win32\Debug\</IntDir>
+    <TargetName>snap7_d</TargetName>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <LinkIncremental>true</LinkIncremental>
     <OutDir>..\..\bin\Win64\</OutDir>
-    <IntDir>..\..\temp\Win64\</IntDir>
-    <TargetName>snap7</TargetName>
+    <IntDir>..\..\temp\Win64\Debug\</IntDir>
+    <TargetName>snap7_d</TargetName>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
     <LinkIncremental>false</LinkIncremental>
     <OutDir>..\..\bin\Win32\</OutDir>
-    <IntDir>..\..\temp\Win32\</IntDir>
+    <IntDir>..\..\temp\Win32\Release\</IntDir>
     <TargetName>snap7</TargetName>
     <RunCodeAnalysis>false</RunCodeAnalysis>
     <CodeAnalysisRuleSet>AllRules.ruleset</CodeAnalysisRuleSet>
@@ -95,7 +95,7 @@
     <LinkIncremental>false</LinkIncremental>
     <RunCodeAnalysis>false</RunCodeAnalysis>
     <OutDir>..\..\bin\Win64\</OutDir>
-    <IntDir>..\..\temp\Win64\</IntDir>
+    <IntDir>..\..\temp\Win64\Release\</IntDir>
     <TargetName>snap7</TargetName>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">

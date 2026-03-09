@@ -1,6 +1,6 @@
-build/
+build/bin/
+build/temp/
+build/windows/VS2022/.vs/
 *~
 *\ Kopie.*
 *\ fixed.*
-*.dll
-*.lib
