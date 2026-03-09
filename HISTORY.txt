@@ -1,3 +1,39 @@
+======================================================================[2025-11-06]
+Version 1.4.4 - Bugfix release
+----------------------------------------------------------------------------------
+[Fixed]
+
+- Client
+  Potential heap corruption after a timeout: if a stale PLC response arrived
+  during a subsequent request, the sequence number was not verified and the
+  mismatched payload was memcpy'd into the user buffer.
+  Now the sequence number of every response is matched against the request.
+  If a mismatch is detected, the frame is treated as an error.
+  The new parameters p_u16_FrameDropsRead and p_u16_FrameDropsWrite control
+  how many stale frames may be dropped while waiting for the expected response
+  before an error is returned. Both default to 0 (no dropping).
+  See: https://sourceforge.net/p/snap7/discussion/bugfix/thread/de352e4cc2/
+
+- Client
+  Wrong item start address was computed for multi-PDU transfers of Counter and
+  Timer areas: the start index was advanced by NumElements*WordSize instead of
+  NumElements, causing reads and writes to address the wrong elements from the
+  second PDU onward.
+  See: https://sourceforge.net/p/snap7/discussion/bugfix/thread/049b691b/
+
+- Client
+  Added range and consistency checks on all response fields (ParLen, DataLen,
+  ItemCount, ReturnCode, TransportSize, DataLength) before accepting or copying
+  any data from a PLC response.
+
+[Added]
+
+- Client
+  p_u16_FrameDropsRead / p_u16_FrameDropsWrite parameters (SetParam/GetParam).
+  When set to a value greater than 0, the client will discard up to that many
+  out-of-sequence frames and continue waiting for the matching response instead
+  of returning an error immediately.
+
 ======================================================================[2016-12-04]
 Version 1.4.3 - Small bugfix, repository change, repository split
 ----------------------------------------------------------------------------------
