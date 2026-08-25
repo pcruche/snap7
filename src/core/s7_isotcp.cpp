@@ -242,7 +242,11 @@ int TIsoTcpSocket::isoConnect()
 		else
 			Result =SetIsoError(errIsoSendPacket);
 
-		if (Result!=0)
+		// A receive/send failure already force-closed the socket via CloseOnError, which (unlike
+		// SckDisconnect/DestroySocket) preserves LastTcpError - only tear down here when the
+		// socket is still open (a protocol/format failure with a fully-received response), so a
+		// prior transport failure's LastTcpError is not clobbered back to 0.
+		if ((Result!=0) && Connected)
 			SckDisconnect();
 	}
 	return Result;
@@ -274,9 +278,9 @@ int TIsoTcpSocket::isoSendBuffer(void *Data, int Size)
 		if (Data!=0) // Data=null ==> use internal buffer PDU.Payload
             memcpy(&PDU.Payload, Data, Size);
         // Send over TCP/IP
-        SendPacket(&PDU, IsoSize);
+        Result =SendPacket(&PDU, IsoSize);
 
-        if (LastTcpError!=0)
+        if (Result!=0)
             Result =SetIsoError(errIsoSendPacket);
 	}
 	else
@@ -361,8 +365,8 @@ int TIsoTcpSocket::isoSendPDU(PIsoDataPDU Data)
 	Result=CheckPDU(Data,pdu_type_DT);
 	if (Result==0)
 	{
-		SendPacket(Data,PDUSize(Data));
-		if (LastTcpError!=0)
+		Result=SendPacket(Data,PDUSize(Data));
+		if (Result!=0)
 			Result=SetIsoError(errIsoSendPacket);
 	}
     return Result;

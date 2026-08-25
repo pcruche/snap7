@@ -223,6 +223,7 @@ const int p_u32_RecoveryTime    = 14;
 const int p_u32_KeepAliveTime   = 15;
 const int p_u16_FrameDropsRead  = 16;
 const int p_u16_FrameDropsWrite = 17;
+const int p_i32_ConnTimeout     = 18;
 
 // Client/Partner Job status 
 const int JobComplete           = 0;

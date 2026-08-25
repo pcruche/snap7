@@ -241,6 +241,9 @@ private:
         void DestroySocket();
         void SetSocketOptions();
         bool CanWrite(int Timeout);
+        // Toggles FSocket's blocking mode. On failure sets LastTcpError and returns false;
+        // FSocket's mode is then whatever the failed ioctlsocket/fcntl call left it as.
+        bool SetNonBlocking(bool NonBlocking);
         void GetLocal();
         void GetRemote();
         void SetSin(sockaddr_in &sin, char *Address, u_short Port);
@@ -294,7 +297,11 @@ public:
         int PingTimeout;
         int RecvTimeout;
         int SendTimeout;
-        //int ConnTimeout;
+        // Upper bound (ms) for TCP connection establishment (SckConnect), independent of
+        // PingTimeout : PingTimeout only bounds the optional ICMP precheck, never the TCP
+        // connect deadline. ConnTimeout==0 disables the custom deadline and falls back to a
+        // plain blocking connect() (platform/OS-default duration) instead of an unbounded wait.
+        int ConnTimeout;
         // Output : Last operation error
         int LastTcpError;
         // Output : Connected to the remote Host/Peer/Client
@@ -304,7 +311,9 @@ public:
         virtual ~TMsgSocket();
         // Returns true if "something" can be read during the Timeout interval..
         bool CanRead(int Timeout);
-        // Connects to a peer (using RemoteAddress and RemotePort)
+        // Connects to a peer (using RemoteAddress and RemotePort). Nonblocking connect bounded
+        // by ConnTimeout, independent of the optional ICMP precheck (PingTimeout). Blocking mode
+        // is restored on success; the socket is closed on every failure path, including timeout.
         int SckConnect(); // (client-side)
         // Disconnects from a peer (gracefully)
         void SckDisconnect();
@@ -321,7 +330,14 @@ public:
         // Pings the peer before connecting
         bool Ping(char *Host);
         bool Ping(sockaddr_in Addr);
-        // Sends a packet
+        // Sends exactly Size bytes before one SendTimeout-based deadline elapses (SendTimeout==0
+        // means no deadline : blocking sends until complete, matching the pre-existing zero
+        // semantics). Accumulates positive short sends against the remaining budget instead of
+        // granting each partial send a fresh SendTimeout. Returns 0 on a complete send; on
+        // failure or timeout returns/sets LastTcpError to the real select()/send() error, or
+        // WSAETIMEDOUT only when the socket stayed open and the deadline expired. Any failure
+        // force-closes the socket via CloseOnError so the caller cannot reuse a desynchronized
+        // stream for a subsequent request.
         int SendPacket(void *Data,  int Size);
         // Returns true if a Packet at least of "Size" bytes is ready to be read
         bool PacketReady(int Size);

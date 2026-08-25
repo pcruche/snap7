@@ -95,6 +95,12 @@ TMsgSocket::TMsgSocket()
     RecvTimeout=500;
     SendTimeout=10;
     PingTimeout=750;
+    // Connect previously had no dedicated deadline : Windows blocked on connect() for the
+    // OS-default duration, and Unix's nonblocking connect (mis)used PingTimeout as its select
+    // deadline. 3000 ms bounds the connect independent of PingTimeout without shortening any
+    // previously working connect (both paths already tolerated multi-second waits). Confirmed
+    // as the default with the repository owner (2026-08-25, Task 04).
+    ConnTimeout=3000;
     Connected=false;
     FSocket=INVALID_SOCKET;
     LastTcpError=0;
@@ -316,7 +322,12 @@ bool TMsgSocket::CanWrite(int Timeout)
     fd_set FDset;
 
 	if(FSocket == INVALID_SOCKET)
+	{
+		// An invalid socket is a genuine socket-state error, not a silent-peer timeout : callers
+		// (e.g. SendPacket) must not report WSAETIMEDOUT for it. Mirrors CanRead.
+		LastTcpError = WSAENOTCONN;
 		return false;
+	}
 
     TimeV.tv_usec = (Timeout % 1000) * 1000;
     TimeV.tv_sec = Timeout / 1000;
@@ -362,15 +373,43 @@ bool TMsgSocket::CanRead(int Timeout)
     return (x > 0);
 }
 //---------------------------------------------------------------------------
+bool TMsgSocket::SetNonBlocking(bool NonBlocking)
+{
+#ifdef OS_WINDOWS
+    u_long NbMode = NonBlocking ? 1 : 0;
+    if (ioctlsocket(FSocket, FIONBIO, &NbMode)!=0)
+    {
+        LastTcpError = GetLastSocketError();
+        return false;
+    }
+#else
+    int Flags = fcntl(FSocket, F_GETFL, 0);
+    if (Flags<0)
+    {
+        LastTcpError = GetLastSocketError();
+        return false;
+    }
+    int NewFlags = NonBlocking ? (Flags | O_NONBLOCK) : (Flags & ~O_NONBLOCK);
+    if (fcntl(FSocket, F_SETFL, NewFlags)==-1)
+    {
+        LastTcpError = GetLastSocketError();
+        return false;
+    }
+#endif
+    return true;
+}
+//---------------------------------------------------------------------------
 #ifdef NON_BLOCKING_CONNECT
 //
-// Non blocking connection (UNIX) Thanks to Rolf Stalder
+// Non blocking connection (UNIX), originally by Rolf Stalder.
+// Bounded by ConnTimeout, never by PingTimeout (PingTimeout only bounds the optional ICMP
+// precheck elsewhere in the API - this path does not ping).
 //
 int TMsgSocket::SckConnect()
 {
 	int n, flags, err;
 	socklen_t len;
-	fd_set rset, wset;
+	fd_set wset, eset;
 	struct timeval tval;
 
  	SetSin(RemoteSin, RemoteAddress, RemotePort);
@@ -378,82 +417,109 @@ int TMsgSocket::SckConnect()
 	if (LastTcpError == 0) {
 		CreateSocket();
 		if (LastTcpError == 0) {
-			flags = fcntl(FSocket, F_GETFL, 0);
-			if (flags >= 0) {
-				if (fcntl(FSocket, F_SETFL, flags | O_NONBLOCK)  != -1) {
-					n = connect(FSocket, (struct sockaddr*)&RemoteSin, sizeof(RemoteSin));
-					if (n < 0) {
-						if (errno != EINPROGRESS) {
-							LastTcpError = GetLastSocketError();
-						}
-						else {
-							// still connecting ...
-							FD_ZERO(&rset);
-							FD_SET(FSocket, &rset);
-							wset = rset;
-							tval.tv_sec = PingTimeout / 1000;
-							tval.tv_usec = (PingTimeout % 1000) * 1000;
-
-							n = select(FSocket+1, &rset, &wset, NULL,
-							           (PingTimeout ? &tval : NULL));
-							if (n == 0) {
-								// timeout
-								LastTcpError = WSAEHOSTUNREACH;
+			if (ConnTimeout<=0) {
+				// ConnTimeout==0 : no custom deadline - fall back to a plain blocking
+				// connect() (platform/OS-default duration) instead of an unbounded select.
+				n = connect(FSocket, (struct sockaddr*)&RemoteSin, sizeof(RemoteSin));
+				if (SockCheck(n)==0) {
+					GetLocal();
+					ClientHandle = LocalSin.sin_addr.s_addr;
+				}
+			}
+			else {
+				flags = fcntl(FSocket, F_GETFL, 0);
+				if (flags >= 0) {
+					if (fcntl(FSocket, F_SETFL, flags | O_NONBLOCK)  != -1) {
+						n = connect(FSocket, (struct sockaddr*)&RemoteSin, sizeof(RemoteSin));
+						if (n < 0) {
+							if (errno != EINPROGRESS) {
+								LastTcpError = GetLastSocketError();
 							}
 							else {
-								if (FD_ISSET(FSocket, &rset) || FD_ISSET(FSocket, &wset)) {
-									err = 0;
-									len = sizeof(err);
-									if (getsockopt(
-									      FSocket, SOL_SOCKET, SO_ERROR, &err, &len) == 0) {
-										if (err) {
-											 LastTcpError = err;
-										}
-										else {
-											if (fcntl(FSocket, F_SETFL, flags) != -1) {
-												GetLocal();
-												ClientHandle = LocalSin.sin_addr.s_addr;
+								// still connecting ...
+								FD_ZERO(&wset);
+								FD_SET(FSocket, &wset);
+								eset = wset;
+								tval.tv_sec = ConnTimeout / 1000;
+								tval.tv_usec = (ConnTimeout % 1000) * 1000;
+
+								n = select(FSocket+1, NULL, &wset, &eset, &tval);
+								if (n == 0) {
+									// deadline expired, socket still open but unconnected
+									LastTcpError = WSAETIMEDOUT;
+								}
+								else if (n == SOCKET_ERROR) {
+									LastTcpError = GetLastSocketError();
+								}
+								else {
+									if (FD_ISSET(FSocket, &wset) || FD_ISSET(FSocket, &eset)) {
+										err = 0;
+										len = sizeof(err);
+										if (getsockopt(
+										      FSocket, SOL_SOCKET, SO_ERROR, &err, &len) == 0) {
+											if (err) {
+												 LastTcpError = err;
 											}
 											else {
-												LastTcpError = GetLastSocketError();
+												if (fcntl(FSocket, F_SETFL, flags) != -1) {
+													GetLocal();
+													ClientHandle = LocalSin.sin_addr.s_addr;
+												}
+												else {
+													LastTcpError = GetLastSocketError();
+												}
 											}
+										}
+										else {
+											LastTcpError = GetLastSocketError();
 										}
 									}
 									else {
-										LastTcpError = GetLastSocketError();
+										LastTcpError = WSAETIMEDOUT;
 									}
 								}
-								else {
-									LastTcpError = -1;
-								}
+							} // still connecting
+						}
+						else if (n == 0) {
+							// connected immediatly
+							if (fcntl(FSocket, F_SETFL, flags) != -1) {
+								GetLocal();
+								ClientHandle = LocalSin.sin_addr.s_addr;
 							}
-						} // still connecting
+							else {
+								LastTcpError = GetLastSocketError();
+							}
+						}
 					}
-					else if (n == 0) {
-						// connected immediatly
-						GetLocal();
-						ClientHandle = LocalSin.sin_addr.s_addr;
-					}
+					else {
+						LastTcpError = GetLastSocketError();
+					} // fcntl(F_SETFL)
 				}
 				else {
 					LastTcpError = GetLastSocketError();
-				} // fcntl(F_SETFL)
-			}
-			else {
-				LastTcpError = GetLastSocketError();
-			} // fcntl(F_GETFL)
+				} // fcntl(F_GETFL)
+			} // ConnTimeout>0
 		} //valid socket
 	} // LastTcpError==0
 	Connected=LastTcpError==0;
+	if (!Connected)
+		CloseOnError();
  	return LastTcpError;
 }
 #else
 //
-// Regular connection (Windows)
+// Non blocking connection (Windows). Bounded by ConnTimeout, never by PingTimeout : PingTimeout
+// only bounds the optional ICMP precheck below, whose failure (WSAEHOSTUNREACH) is never
+// reported as a TCP WSAETIMEDOUT.
 //
 int TMsgSocket::SckConnect()
 {
-    int Result;
+    u_long NbMode;
+    int n, err;
+    int len;
+    fd_set wset, eset;
+    struct timeval tval;
+
     SetSin(RemoteSin, RemoteAddress, RemotePort);
     if (LastTcpError==0)
     {
@@ -462,19 +528,105 @@ int TMsgSocket::SckConnect()
             CreateSocket();
             if (LastTcpError==0)
             {
-                Result=connect(FSocket, (struct sockaddr*)&RemoteSin, sizeof(RemoteSin));
-                if (SockCheck(Result)==0)
+                if (ConnTimeout<=0)
                 {
-                    GetLocal();
-                    // Client handle is self_address (here the connection is ACTIVE)
-                    ClientHandle=LocalSin.sin_addr.s_addr;
+                    // ConnTimeout==0 : no custom deadline - fall back to a plain blocking
+                    // connect() (platform/OS-default duration) instead of an unbounded select.
+                    n = connect(FSocket, (struct sockaddr*)&RemoteSin, sizeof(RemoteSin));
+                    if (SockCheck(n)==0)
+                    {
+                        GetLocal();
+                        ClientHandle=LocalSin.sin_addr.s_addr;
+                    }
                 }
+                else
+                {
+                    NbMode = 1;
+                    if (ioctlsocket(FSocket, FIONBIO, &NbMode)!=0)
+                        LastTcpError = GetLastSocketError();
+                    else
+                    {
+                        n = connect(FSocket, (struct sockaddr*)&RemoteSin, sizeof(RemoteSin));
+                        if (n==0)
+                        {
+                            // connected immediately
+                            NbMode = 0;
+                            if (ioctlsocket(FSocket, FIONBIO, &NbMode)!=0)
+                                LastTcpError = GetLastSocketError();
+                            else
+                            {
+                                GetLocal();
+                                ClientHandle=LocalSin.sin_addr.s_addr;
+                            }
+                        }
+                        else
+                        {
+                            err = GetLastSocketError();
+                            // WSAEWOULDBLOCK is the documented Winsock nonblocking-connect-pending
+                            // code; WSAEINPROGRESS is accepted too, matching the Unix EINPROGRESS
+                            // check and guarding against providers/LSPs that surface it instead.
+                            if (err!=WSAEWOULDBLOCK && err!=WSAEINPROGRESS)
+                                LastTcpError = err;
+                            else
+                            {
+                                // still connecting ...
+                                FD_ZERO(&wset);
+                                FD_SET(FSocket, &wset);
+                                eset = wset;
+                                tval.tv_sec = ConnTimeout / 1000;
+                                tval.tv_usec = (ConnTimeout % 1000) * 1000;
+
+                                n = select((int)FSocket+1, NULL, &wset, &eset, &tval);
+                                if (n==0)
+                                {
+                                    // deadline expired, socket still open but unconnected
+                                    LastTcpError = WSAETIMEDOUT;
+                                }
+                                else if (n==SOCKET_ERROR)
+                                {
+                                    LastTcpError = GetLastSocketError();
+                                }
+                                else
+                                {
+                                    if (FD_ISSET(FSocket, &wset) || FD_ISSET(FSocket, &eset))
+                                    {
+                                        err = 0;
+                                        len = sizeof(err);
+                                        if (getsockopt(
+                                              FSocket, SOL_SOCKET, SO_ERROR, (char*)&err, &len)==0)
+                                        {
+                                            if (err)
+                                                LastTcpError = err;
+                                            else
+                                            {
+                                                NbMode = 0;
+                                                if (ioctlsocket(FSocket, FIONBIO, &NbMode)!=0)
+                                                    LastTcpError = GetLastSocketError();
+                                                else
+                                                {
+                                                    GetLocal();
+                                                    ClientHandle=LocalSin.sin_addr.s_addr;
+                                                }
+                                            }
+                                        }
+                                        else
+                                            LastTcpError = GetLastSocketError();
+                                    }
+                                    else
+                                        LastTcpError = WSAETIMEDOUT;
+                                }
+                            } // still connecting
+                        }
+                    } // nonblocking mode set
+                } // ConnTimeout>0
             }
         }
         else
             LastTcpError=WSAEHOSTUNREACH;
     }
     Connected=LastTcpError==0;
+    if (!Connected)
+        CloseOnError();
     return LastTcpError;
 }
 #endif
@@ -559,24 +711,91 @@ socket_t TMsgSocket::SckAccept()
 //---------------------------------------------------------------------------
 int TMsgSocket::SendPacket(void *Data, int Size)
 {
-    int Result;
+    pbyte p = pbyte(Data);
+    int Sent = 0;
+    longword Start = SysGetTick();
+    LastTcpError = 0;
 
-    LastTcpError=0;
-    if (SendTimeout>0)
+    if (FSocket==INVALID_SOCKET)
     {
-        if (!CanWrite(SendTimeout))
+        // A genuine socket-state error, not a silent-peer timeout : mirrors CanRead/CanWrite.
+        LastTcpError = WSAENOTCONN;
+        CloseOnError();
+        return LastTcpError;
+    }
+
+    // SendTimeout==0 keeps the pre-existing zero semantics : blocking send(), no deadline.
+    // For SendTimeout>0 the socket is switched to nonblocking for the duration of this call :
+    // CanWrite()'s readiness check alone does not bound a blocking send(), because "writable"
+    // only means the send buffer has *some* room, not that all Size-Sent bytes fit without the
+    // call blocking further once that room is exhausted mid-write. A nonblocking send() only
+    // ever writes what currently fits and returns, so the CanWrite() wait is the sole source of
+    // blocking and the deadline is genuinely enforced.
+    bool Bounded = SendTimeout>0;
+    if (Bounded && !SetNonBlocking(true))
+    {
+        CloseOnError();
+        return LastTcpError;
+    }
+
+    while (Sent<Size)
+    {
+        if (Bounded)
         {
-            LastTcpError = WSAETIMEDOUT;
-            return LastTcpError;
+            longword Elapsed = DeltaTime(Start);
+            longword Remaining = (Elapsed>=(longword)SendTimeout) ? 0 : (longword)SendTimeout-Elapsed;
+
+            // preserve a real select() error (see CanWrite) instead of reporting a plain timeout
+            if (!CanWrite((int)Remaining))
+            {
+                if (LastTcpError==0)
+                    LastTcpError = WSAETIMEDOUT;
+                break;
+            }
+        }
+
+        int n = send(FSocket, (char*)(p+Sent), Size-Sent, MSG_NOSIGNAL);
+        if (n>0)
+        {
+            Sent += n;
+            continue;
+        }
+        if (n==0)
+        {
+            // send() returning 0 for a nonzero request indicates the peer is gone, not a timeout.
+            LastTcpError = WSAECONNRESET;
+            break;
+        }
+        // n<0
+        {
+            int Err = GetLastSocketError();
+            if (Err==WSAEINTR)
+                continue; // interrupted syscall, retry within the remaining deadline
+            if (Bounded && Err==WSAEWOULDBLOCK)
+                continue; // nothing fit right now; CanWrite() above waits for room next iteration
+            LastTcpError = Err;
+            break;
         }
     }
-    if (send(FSocket, (char*)Data, Size, MSG_NOSIGNAL)==Size)
-        return 0;
-    else
-        Result =SOCKET_ERROR;
 
-    SockCheck(Result);
-    return Result;
+    if (Sent==Size)
+    {
+        LastTcpError = 0;
+        if (Bounded && !SetNonBlocking(false))
+        {
+            CloseOnError();
+            return LastTcpError;
+        }
+        return 0;
+    }
+
+    if (LastTcpError==0)
+        LastTcpError = WSAETIMEDOUT;
+
+    // A failed or timed-out send leaves the request stream desynchronized : invalidate the
+    // connection so it cannot be reused for the next request (see ReceiveExact/CloseOnError).
+    CloseOnError();
+    return LastTcpError;
 }
 //---------------------------------------------------------------------------
 bool TMsgSocket::PacketReady(int Size)

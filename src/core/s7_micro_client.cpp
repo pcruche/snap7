@@ -2838,6 +2838,9 @@ int TSnap7MicroClient::GetParam(int ParamNumber, void *pValue)
     case p_u16_FrameDropsWrite:
         *Puint16_t(pValue)=FrameDropsWrite;
         break;
+    case p_i32_ConnTimeout:
+        *Pint32_t(pValue)=ConnTimeout;
+        break;
 	default: return errCliInvalidParamNumber;
     }
     return 0;
@@ -2882,6 +2885,9 @@ int TSnap7MicroClient::SetParam(int ParamNumber, void *pValue)
         break;
     case p_u16_FrameDropsWrite:
         FrameDropsWrite = *Puint16_t(pValue);
+        break;
+    case p_i32_ConnTimeout:
+        ConnTimeout=*Pint32_t(pValue);
         break;
 
 	default: return errCliInvalidParamNumber;
