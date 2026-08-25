@@ -1,2 +1,8 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# This repository's tracked sources are CRLF on disk (Windows-native); without this, git's
+# default core.whitespace rules (blank-at-eol) flag every line's trailing CR as "trailing
+# whitespace" in `git diff --check` and pre-commit whitespace checks, even for untouched
+# CRLF conventions.
+* whitespace=cr-at-eol

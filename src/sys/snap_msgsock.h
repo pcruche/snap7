@@ -258,8 +258,22 @@ protected:
         int WaitingData();
         // Waits until there at least "size" bytes ready to be read or until receive timeout occurs
         int WaitForData(int Size, int Timeout);
-        // Clear socket input buffer
+        // Clear socket input buffer. Best-effort/bounded; only for graceful shutdown paths
+        // (DestroySocket, isoDisconnect). Never used to recover a client request stream after
+        // a receive timeout/error : see ReceiveExact/CloseOnError for that.
         void Purge();
+        // Reads exactly Size bytes before Start+TimeoutMs (ms, monotonic via SysGetTick/DeltaTime)
+        // elapses. Accumulates partial reads. LastTcpError on return distinguishes:
+        //  - WSAETIMEDOUT  : the socket remained open and readable-wait exhausted the deadline;
+        //  - WSAECONNRESET : the peer closed the connection (recv returned 0), with or without
+        //                    partial data already received - never reported as a timeout;
+        //  - the real select()/recv() error otherwise (never silently replaced by WSAETIMEDOUT).
+        // On any failure the socket is force-closed via CloseOnError so the caller cannot reuse
+        // a timed-out or desynchronized stream for a subsequent request.
+        int ReceiveExact(void *Data, int Size, longword Start, int TimeoutMs, int &Received);
+        // Force-closes the socket after a fatal receive error and marks Connected false, without
+        // clearing LastTcpError (unlike SckDisconnect/DestroySocket/ForceClose, which reset it).
+        void CloseOnError();
 public:
         longword ClientHandle;
         longword LocalBind;
@@ -313,8 +327,12 @@ public:
         bool PacketReady(int Size);
         // Receives everything
         int Receive(void *Data, int BufSize, int & SizeRecvd);
-        // Receives a packet of size specified.
+        // Receives a packet of size specified, using a fresh RecvTimeout-based deadline.
         int RecvPacket(void *Data, int Size);
+        // Receives a packet of size specified, sharing the deadline (RecvTimeout budget total,
+        // measured from Start) with any earlier sub-read of the same logical request - e.g. a
+        // TPKT header followed by its payload must not each get a full new RecvTimeout.
+        int RecvPacket(void *Data, int Size, longword Start);
         // Peeks a packet of size specified without extract it from the socket queue
         int PeekPacket(void *Data, int Size);
         virtual bool Execute();

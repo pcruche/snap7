@@ -30,6 +30,10 @@
 
 static SocketsLayer SocketsLayerInitializer;
 
+// Purge() upper bound on wall-clock time : a peer that keeps streaming data must not be able to
+// keep a graceful-shutdown drain running indefinitely.
+static longword const PurgeTimeBudgetMs = 200;
+
 //---------------------------------------------------------------------------
 //  Base class endian aware
 //---------------------------------------------------------------------------
@@ -161,16 +165,34 @@ void TMsgSocket::Purge()
 {
     // small buffer to empty the socket
     char Trash[512];
-    int Read;
-    if (LastTcpError!=WSAECONNRESET)
+
+    if ((LastTcpError==WSAECONNRESET) || (FSocket==INVALID_SOCKET))
+        return;
+
+    // Bounded/nonblocking : check readability before every recv, stop on would-block/zero/error,
+    // and never run past PurgeTimeBudgetMs of wall-clock time. A previous version re-read
+    // unconditionally after an exact 512-byte read, which could then block on a socket that had
+    // gone silent; an unbounded readable-while-loop could also run indefinitely against a peer
+    // that keeps streaming data.
+    longword Start = SysGetTick();
+    while ((DeltaTime(Start)<PurgeTimeBudgetMs) && CanRead(0))
     {
-        if (CanRead(0)) {
-           do
-           {
-               Read=recv(FSocket, Trash, 512, MSG_NOSIGNAL );
-           } while(Read==512);
-        }
+        int Read=recv(FSocket, Trash, sizeof(Trash), MSG_NOSIGNAL);
+        if (Read<=0)
+            break;
     }
+}
+//---------------------------------------------------------------------------
+void TMsgSocket::CloseOnError()
+{
+    int SavedError=LastTcpError;
+    if (FSocket!=INVALID_SOCKET)
+    {
+        Msg_CloseSocket(FSocket);
+        FSocket=INVALID_SOCKET;
+    }
+    Connected=false;
+    LastTcpError=SavedError;
 }
 //---------------------------------------------------------------------------
 void TMsgSocket::CreateSocket()
@@ -226,9 +248,13 @@ int TMsgSocket::WaitingData()
 #ifdef OS_WINDOWS
     if (ioctlsocket(FSocket, FIONREAD, &x) == 0)
         result = x;
+    else
+        LastTcpError = GetLastSocketError();
 #else
     if (ioctl(FSocket, FIONREAD, &x) == 0)
         result = x;
+    else
+        LastTcpError = GetLastSocketError();
 #endif
     if (result>MaxPacketSize)
         result = MaxPacketSize;
@@ -314,7 +340,12 @@ bool TMsgSocket::CanRead(int Timeout)
     fd_set FDset;
 
 	if(FSocket == INVALID_SOCKET)
+	{
+		// An invalid socket is a genuine socket-state error, not a silent-peer timeout : callers
+		// (e.g. ReceiveExact) must not report WSAETIMEDOUT for it.
+		LastTcpError = WSAENOTCONN;
 		return false;
+	}
 
 	TimeV.tv_usec = (Timeout % 1000) * 1000;
     TimeV.tv_sec = Timeout / 1000;
@@ -356,14 +387,14 @@ int TMsgSocket::SckConnect()
 							LastTcpError = GetLastSocketError();
 						}
 						else {
-							// still connecting ... 
+							// still connecting ...
 							FD_ZERO(&rset);
 							FD_SET(FSocket, &rset);
 							wset = rset;
 							tval.tv_sec = PingTimeout / 1000;
 							tval.tv_usec = (PingTimeout % 1000) * 1000;
 
-							n = select(FSocket+1, &rset, &wset, NULL, 
+							n = select(FSocket+1, &rset, &wset, NULL,
 							           (PingTimeout ? &tval : NULL));
 							if (n == 0) {
 								// timeout
@@ -372,7 +403,7 @@ int TMsgSocket::SckConnect()
 							else {
 								if (FD_ISSET(FSocket, &rset) || FD_ISSET(FSocket, &wset)) {
 									err = 0;
-									len = sizeof(err);						
+									len = sizeof(err);
 									if (getsockopt(
 									      FSocket, SOL_SOCKET, SO_ERROR, &err, &len) == 0) {
 										if (err) {
@@ -397,8 +428,8 @@ int TMsgSocket::SckConnect()
 								}
 							}
 						} // still connecting
-					} 
-					else if (n == 0) { 
+					}
+					else if (n == 0) {
 						// connected immediatly
 						GetLocal();
 						ClientHandle = LocalSin.sin_addr.s_addr;
@@ -411,7 +442,7 @@ int TMsgSocket::SckConnect()
 			else {
 				LastTcpError = GetLastSocketError();
 			} // fcntl(F_GETFL)
-		} //valid socket 
+		} //valid socket
 	} // LastTcpError==0
 	Connected=LastTcpError==0;
  	return LastTcpError;
@@ -529,7 +560,7 @@ socket_t TMsgSocket::SckAccept()
 int TMsgSocket::SendPacket(void *Data, int Size)
 {
     int Result;
-    
+
     LastTcpError=0;
     if (SendTimeout>0)
     {
@@ -569,7 +600,8 @@ int TMsgSocket::Receive(void *Data, int BufSize, int &SizeRecvd)
                 LastTcpError=GetLastSocketError(); // we need to know what happened
     }
     else
-        LastTcpError = WSAETIMEDOUT;
+        if (LastTcpError==0) // don't overwrite a real select() error recorded by CanRead
+            LastTcpError = WSAETIMEDOUT;
 
     if (LastTcpError==WSAECONNRESET)
         Connected = false;
@@ -577,27 +609,72 @@ int TMsgSocket::Receive(void *Data, int BufSize, int &SizeRecvd)
     return LastTcpError;
 }
 //---------------------------------------------------------------------------
+int TMsgSocket::ReceiveExact(void *Data, int Size, longword Start, int TimeoutMs, int &Received)
+{
+    pbyte p = pbyte(Data);
+    Received = 0;
+    LastTcpError = 0;
+
+    while (Received<Size)
+    {
+        longword Elapsed = DeltaTime(Start);
+        longword Remaining = (Elapsed>=(longword)TimeoutMs) ? 0 : (longword)TimeoutMs-Elapsed;
+
+        // preserve a real select() error (see CanRead) instead of reporting a plain timeout
+        if (!CanRead((int)Remaining))
+        {
+            if (LastTcpError==0)
+                LastTcpError = WSAETIMEDOUT;
+            break;
+        }
+
+        int n = recv(FSocket, (char*)(p+Received), Size-Received, MSG_NOSIGNAL);
+        if (n>0)
+        {
+            Received += n;
+            continue;
+        }
+        if (n==0)
+        {
+            // Orderly close : never a timeout, whether or not we already read part of Size.
+            LastTcpError = WSAECONNRESET;
+            break;
+        }
+        // n<0
+        {
+            int Err = GetLastSocketError();
+            if (Err==WSAEINTR)
+                continue; // interrupted syscall, retry within the remaining deadline
+            LastTcpError = Err;
+            break;
+        }
+    }
+
+    if (Received==Size)
+    {
+        LastTcpError = 0;
+        return 0;
+    }
+
+    if (LastTcpError==0)
+        LastTcpError = WSAETIMEDOUT;
+
+    // A timeout, partial packet, or fatal receive error leaves the request stream
+    // desynchronized : invalidate the connection so it cannot be reused for the next request.
+    CloseOnError();
+    return LastTcpError;
+}
+//---------------------------------------------------------------------------
 int TMsgSocket::RecvPacket(void *Data, int Size)
 {
-    int BytesRead;
-    WaitForData(Size, RecvTimeout);
-    if (LastTcpError==0)
-    {
-        BytesRead=recv(FSocket, (char*)Data, Size, MSG_NOSIGNAL);
-        if (BytesRead==0)
-            LastTcpError = WSAECONNRESET;  // Connection reset by Peer
-        else
-            if (BytesRead<0)
-                LastTcpError = GetLastSocketError();
-    }
-    else // After the timeout the bytes waiting were less then we expected
-        if (LastTcpError==WSAETIMEDOUT)
-            Purge();
-
-    if (LastTcpError==WSAECONNRESET)
-        Connected =false;
-
-    return LastTcpError;
+    longword Start = SysGetTick();
+    return RecvPacket(Data, Size, Start);
+}
+//---------------------------------------------------------------------------
+int TMsgSocket::RecvPacket(void *Data, int Size, longword Start)
+{
+    int Received;
+    return ReceiveExact(Data, Size, Start, RecvTimeout, Received);
 }
 //---------------------------------------------------------------------------
 int TMsgSocket::PeekPacket(void *Data, int Size)

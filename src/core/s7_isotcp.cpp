@@ -183,6 +183,7 @@ int TIsoTcpSocket::isoConnect()
     PIsoControlPDU ControlPDU;
 	u_int Length;
 	int Result;
+	longword Start;
 
 	// Build the default connection telegram
 	BuildControlPDU();
@@ -202,9 +203,12 @@ int TIsoTcpSocket::isoConnect()
 		SendPacket(ControlPDU, Length);
 		if (LastTcpError==0)
 		{
+			// TPKT header and COTP body of the Connection Confirm share one deadline :
+			// a slow-but-answering peer must not get a fresh RecvTimeout for each sub-read.
+			Start = SysGetTick();
 			TmpControlPDU = pbyte(ControlPDU);
 			// Receives TPKT header (4 bytes)
-			RecvPacket(TmpControlPDU, sizeof(TTPKT));
+			RecvPacket(TmpControlPDU, sizeof(TTPKT), Start);
 			if (LastTcpError==0)
 			{
 				// Calc the packet length
@@ -216,7 +220,7 @@ int TIsoTcpSocket::isoConnect()
 					TmpControlPDU+=sizeof(TTPKT);
 					Length -= sizeof(TTPKT);
 					// Receives remainin bytes 4 bytes after
-					RecvPacket(TmpControlPDU, Length);
+					RecvPacket(TmpControlPDU, Length, Start);
 					if (LastTcpError==0)
 					{
 						// Finally checks the Connection Confirm telegram
@@ -232,9 +236,8 @@ int TIsoTcpSocket::isoConnect()
 			}
 			else
 				Result =SetIsoError(errIsoRecvPacket);
-			// Flush buffer
-			if (Result!=0)
-				Purge();
+			// A receive failure already force-closed the socket (see ReceiveExact/CloseOnError);
+			// no Purge needed/possible here.
 		}
 		else
 			Result =SetIsoError(errIsoSendPacket);
@@ -368,13 +371,17 @@ int TIsoTcpSocket::isoSendPDU(PIsoDataPDU Data)
 int TIsoTcpSocket::isoRecvFragment(void *From, int Max, int &Size, bool &EoT)
 {
 	int DataLength;
+	longword Start;
 
 	Size =0;
 	EoT =false;
     byte PDUType;
     ClrIsoError();
+	// TPKT header and payload share one deadline : a slow-but-answering peer must not get
+	// a fresh RecvTimeout for each sub-read of the same fragment.
+	Start = SysGetTick();
 	// header is received always from beginning
-	RecvPacket(&PDU, DataHeaderSize); // TPKT + COPT_DT
+	RecvPacket(&PDU, DataHeaderSize, Start); // TPKT + COPT_DT
 	if (LastTcpError==0)
 	{
         PDUType=PDU.COTP.PDUType;
@@ -391,16 +398,17 @@ int TIsoTcpSocket::isoRecvFragment(void *From, int Max, int &Size, bool &EoT)
 				return SetIsoError(errIsoInvalidPDU);
         }
 
-		DataLength = PDUSize(&PDU) - DataHeaderSize;
+		// Validate the received TPKT length before subtracting the header size from it.
 		if (CheckPDU(&PDU, PDUType)!=0)
 			return LastIsoError;
+		DataLength = PDUSize(&PDU) - DataHeaderSize;
 		// Checks for data presence
 		if (DataLength>0)  // payload present
 		{
 			// Check if the data fits in the buffer
 			if(DataLength<=Max)
 			{
-				RecvPacket(From, DataLength);
+				RecvPacket(From, DataLength, Start);
 				if (LastTcpError!=0)
 					return SetIsoError(errIsoRecvPacket);
 				else
@@ -484,8 +492,14 @@ int TIsoTcpSocket::isoRecvPDU(PIsoDataPDU Data)
             memcpy(Data, &PDU, Size);
 	}
 	else
-        if (LastTcpError!=WSAECONNRESET)
-            Purge();
+	{
+		// Any failure here may have left part of a logical PDU unread on the wire - an invalid or
+		// oversized TPKT/COTP header, too many fragments, or a receive failure that ReceiveExact
+		// already closed the socket for. Force-close unconditionally (idempotent if already
+		// closed) so a stale, still-queued body can never be misread as the header of the next
+		// request. Purge is not used to recover here; see ReceiveExact/CloseOnError.
+		CloseOnError();
+	}
 	return Result;
 }
 //---------------------------------------------------------------------------
