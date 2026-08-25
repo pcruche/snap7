@@ -284,6 +284,26 @@ private:
     int CheckBlock(int BlockType, int BlockNum,  void *pBlock,  int Size);
     int SubBlockToBlock(int SBB);
 protected:
+    // Closes the current stream before reporting a malformed response. Supported synchronous
+    // operations must never continue on a stream whose framing/length contract was violated.
+    int InvalidPlcResponse();
+    // Correlated synchronous exchange for the supported PLS call graph (area read/write,
+    // date/time, SZL-based info operations). Sends the request already built at PDUH_out
+    // (IsoSize bytes) and waits for a complete response matching ExpectedSeq/ExpectedPduType
+    // within one total deadline, discarding at most MaxDrops complete-but-stale frames -
+    // never granting a discarded frame a fresh RecvTimeout. MinHeaderSize is the smallest
+    // response header (TS7ResHeader17 or TS7ResHeader23) the caller may dereference; the
+    // actual received size is validated against it before any header field is read.
+    // On success IsoSize is overwritten with the actual number of payload bytes received
+    // (not a PDULength-derived capacity), so callers can bound their own ParLen/DataLen
+    // parsing against real bytes on the wire. Any failure path (drop budget exhausted,
+    // undersized frame, deadline expiry) force-closes the socket so the next request cannot
+    // reuse a desynchronized stream.
+    int ExchangeCorrelated(int &IsoSize, word ExpectedSeq, byte ExpectedPduType, word MaxDrops, int MinHeaderSize);
+    // Last correlation pair observed. Kept protected so diagnostics/test subclasses can expose
+    // the exact mismatch without changing the C API or wrapper ABI.
+    word LastExpectedSequence;
+    word LastActualSequence;
     word ConnectionType;
     longword JobStart;
     TSnap7Job Job;

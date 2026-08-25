@@ -218,8 +218,10 @@ private:
         int IsoMaxFragments; // max fragments allowed for an ISO telegram
 	// Checks the PDU format
 	int CheckPDU(void *pPDU, u_char PduTypeExpected);
-	// Receives the next fragment
-	int isoRecvFragment(void *From, int Max, int &Size, bool &EoT);
+	// Receives the next fragment. Start is the deadline base (SysGetTick) shared by every
+	// fragment of the same logical PDU, so a multi-fragment receive consumes one RecvTimeout
+	// budget in total instead of granting each fragment a fresh timeout.
+	int isoRecvFragment(void *From, int Max, int &Size, bool &EoT, longword Start);
 protected:
 	TIsoDataPDU PDU;
 	int SetIsoError(int Error);
@@ -252,8 +254,12 @@ public:
 	int isoDisconnect(bool OnlyTCP);
 	// Sends a buffer, a valid header is created
 	int isoSendBuffer(void *Data, int Size);
-	// Receives a buffer
+	// Receives a buffer, using a fresh RecvTimeout-based deadline for the whole PDU.
 	int isoRecvBuffer(void *Data, int & Size);
+	// Receives a buffer, sharing one deadline (Start) across every fragment. A caller that
+	// retries after a stale/mismatched complete frame must pass the same Start again so the
+	// retry consumes only the remaining budget instead of a fresh RecvTimeout.
+	int isoRecvBuffer(void *Data, int & Size, longword Start);
 	// Exchange cycle send->receive
 	int isoExchangeBuffer(void *Data, int & Size);
 	// A PDU is ready (at least its header) to be read
@@ -262,6 +268,8 @@ public:
 	int isoSendPDU(PIsoDataPDU Data);
 	// Same as isoRecvBuffer, but it returns the entire PDU, automatically enques the fragments
 	int isoRecvPDU(PIsoDataPDU Data);
+	// Same as isoRecvPDU, sharing one deadline (Start) across every fragment - see isoRecvBuffer(Start).
+	int isoRecvPDU(PIsoDataPDU Data, longword Start);
 	// Same as isoExchangeBuffer, but the entire PDU has to be provided (in any case a check is performed)
 	int isoExchangePDU(PIsoDataPDU Data);
 	// Peeks an header info to know which kind of telegram is incoming

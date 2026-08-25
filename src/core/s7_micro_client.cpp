@@ -39,30 +39,72 @@ static inline void s7_advance_start(int wordLen, int wordSize, int num, int* pst
     *pstart += s7_is_bit_ct_tm(wordLen) ? num : (num * wordSize);
 }
 
-static int s7_is_expected_resp(const PS7ResHeader23 ans, word expected_seq)
+//---------------------------------------------------------------------------
+// See s7_micro_client.h for the contract. PDUH_out and &PDU.Payload are the same buffer
+// (see the class comment near PDUH_out's use sites), so on entry PDUH_out already holds the
+// IsoSize bytes to send; on return, if Result==0, that same buffer holds the correlated
+// response and IsoSize is the actual number of payload bytes received.
+int TSnap7MicroClient::InvalidPlcResponse()
 {
-    return (ans->PDUType == PduType_response) && (ans->Sequence == expected_seq);
+    CloseOnError();
+    return errCliInvalidPlcAnswer;
 }
 
-static int s7_wait_expected_seq(TSnap7MicroClient* self,
-    word expected_seq,
-    PS7ResHeader23 answer,
-    int max_drops)
+//---------------------------------------------------------------------------
+int TSnap7MicroClient::ExchangeCorrelated(int &IsoSize, word ExpectedSeq, byte ExpectedPduType, word MaxDrops, int MinHeaderSize)
 {
-    int d = 0;
-    while (!s7_is_expected_resp(answer, expected_seq) && d < max_drops)
+    int Result = isoSendBuffer(0, IsoSize);
+    if (Result != 0)
+        return Result;
+
+    // One total deadline for the whole correlated exchange : every retry after a stale/
+    // mismatched complete frame reuses this Start, consuming only the remaining budget.
+    longword Start = SysGetTick();
+    word Drops = 0;
+    LastExpectedSequence = ExpectedSeq;
+    LastActualSequence = ExpectedSeq;
+    for (;;)
     {
-        // read next pdu into same buffer
-        int sz = 0;
-        int r = self->isoRecvBuffer(NULL, sz);
-        if (r != 0) return r; // quit on TCP/ISO error
-        ++d;
-    }
-    if (!s7_is_expected_resp(answer, expected_seq))
-        return errCliInvalidPlcAnswer;
-    return 0;
-}
+        int RecvSize = 0;
+        Result = isoRecvBuffer(0, RecvSize, Start);
+        if (Result != 0)
+            return Result; // TCP/ISO error; the receive path already force-closed the socket
 
+        if ((MinHeaderSize < (int)sizeof(TS7ResHeader17)) || (RecvSize < MinHeaderSize))
+            return InvalidPlcResponse();
+
+        PS7ResHeader17 Hdr = PS7ResHeader17(&PDU.Payload); // common P/PDUType/AB_EX/Sequence/lengths
+        if ((Hdr->P != 0x32) || (Hdr->PDUType != ExpectedPduType))
+            return InvalidPlcResponse();
+
+        // ParLen/DataLen are wire claims. Validate them against bytes actually received before
+        // an operation-specific parser is allowed to dereference either section.
+        int const ParLen = SwapWord(Hdr->ParLen);
+        int const DataLen = SwapWord(Hdr->DataLen);
+        int const BodySize = RecvSize - MinHeaderSize;
+        if ((ParLen > BodySize) || (DataLen > BodySize - ParLen))
+            return InvalidPlcResponse();
+
+        if (Hdr->Sequence == ExpectedSeq)
+        {
+            IsoSize = RecvSize;
+            return 0;
+        }
+
+        // A structurally valid response with the wrong sequence is stale. Count that exact
+        // frame against the drop budget and keep
+        // waiting on the same connection for the expected sequence, using only the time left
+        // on Start. MaxDrops=N permits exactly N such frames; an N+1th mismatch is counted and
+        // then fails immediately.
+        LastActualSequence = Hdr->Sequence;
+        ++Drops;
+        if (Drops > MaxDrops)
+        {
+            CloseOnError();
+            return errCliInvalidPlcAnswer;
+        }
+    }
+}
 //---------------------------------------------------------------------------
 
 TSnap7MicroClient::TSnap7MicroClient()
@@ -81,6 +123,8 @@ TSnap7MicroClient::TSnap7MicroClient()
     ConnectionType = CONNTYPE_PG; // Default connection type
     FrameDropsRead = 0;  // by default no frame drops
     FrameDropsWrite = 0; // by default no frame drops
+    LastExpectedSequence = 0;
+    LastActualSequence = 0;
 	memset(&Job,0,sizeof(TSnap7Job));
 }
 //---------------------------------------------------------------------------
@@ -176,38 +220,41 @@ int TSnap7MicroClient::opReadArea()
           Address = Address >> 8;
           ReqParams->Items[0].Address[0] = Address & 0x000000FF;
 
-          Result = isoExchangeBuffer(0,IsoSize);
+          // ExchangeCorrelated overwrites its size argument with the actual response size;
+          // IsoSize (the request size) is reused unchanged by the next loop iteration, so a
+          // separate variable is used here rather than passing IsoSize itself.
+          int RespSize = IsoSize;
+          Result = ExchangeCorrelated(RespSize, expectedSeq, PduType_response, FrameDropsRead, (int)sizeof(TS7ResHeader23));
           // Get Data
           if (Result==0)  // 1St level Iso
           {
-               // Check for expected response; drop stale frames if needed and configured
-               if (!s7_is_expected_resp(Answer, expectedSeq))
-               {
-                   Result = s7_wait_expected_seq(this, expectedSeq, Answer, FrameDropsRead);
-                   if (Result != 0)
-                      return Result;
-               }
-
                if (Answer->Error != 0)
                   return CpuError(SwapWord(Answer->Error));
-               
-               if (SwapWord(Answer->ParLen) < sizeof(TResFunReadParams))
-                  return errCliInvalidPlcAnswer;
+
+               if (RespSize < (int)ResHeaderSize23 + (int)sizeof(TResFunReadParams))
+                  return InvalidPlcResponse();
+
+               const int parLen = SwapWord(Answer->ParLen);
+               if (parLen != (int)sizeof(TResFunReadParams))
+                  return InvalidPlcResponse();
 
                if (ResParams->ItemCount != 1)
-                  return errCliInvalidPlcAnswer;
+                  return InvalidPlcResponse();
 
                // Item level error
                if (ResData->ReturnCode!=0xFF) // <-- 0xFF means Result OK
                   return CpuError(ResData->ReturnCode);
-                   
+
                Size = 0;
-               // Check header / budget
+               // Check header / budget : bound the claimed DataLen both by what actually
+               // arrived on the wire (RespSize) and by the negotiated PDULength capacity -
+               // capacity alone does not prove those bytes were received (see ExchangeCorrelated).
                const int hdrDataLen = SwapWord(Answer->DataLen);
+               const int actualDataBudget = RespSize - (int)ResHeaderSize23 - parLen;
                const int pduDataBudgetRaw = PDULength - (int)sizeof(TS7ResHeader23) - (int)sizeof(TResFunReadParams);
                const int pduDataBudget = pduDataBudgetRaw > 0 ? pduDataBudgetRaw : 0;
-               if (hdrDataLen < 4 || hdrDataLen > pduDataBudget)
-                  return errCliInvalidPlcAnswer;
+               if (hdrDataLen < 4 || hdrDataLen > pduDataBudget || hdrDataLen > actualDataBudget)
+                  return InvalidPlcResponse();
 
                // Check length and transport size
                const int dlen = SwapWord(ResData->DataLength);
@@ -220,23 +267,23 @@ int TSnap7MicroClient::opReadArea()
                else if (tSize == TS_ResBit)
                   bytesFromDlen = (dlen + 7) >> 3;      // dlen is in bits; round up to full bytes (equals ceil(bits/8))
                else if ((dlen & 7) != 0)
-                  return errCliInvalidPlcAnswer;        // other:  dlen is in bits; must be multiple of 8
+                  return InvalidPlcResponse();          // other: dlen is in bits; must be multiple of 8
                else
                   bytesFromDlen = (dlen >> 3);
 
                // Bytes available in this response
                const int availableBytes = hdrDataLen - 4; // RC+TS+Len: 4 Bytes
                if (availableBytes < 0)
-                  return errCliInvalidPlcAnswer;
+                  return InvalidPlcResponse();
 
                if (bytesFromDlen > availableBytes)
-                   return errCliInvalidPlcAnswer;
+                   return InvalidPlcResponse();
 
                // Bytes expected according to request
                const int expectedBytes = (int)NumElements * WordSize;
 
                if (bytesFromDlen != expectedBytes)
-                  return errCliInvalidPlcAnswer;
+                  return InvalidPlcResponse();
 
                if (expectedBytes > 0)
                   memcpy(Target, &ResData->Data[0], expectedBytes);
@@ -374,34 +421,36 @@ int TSnap7MicroClient::opWriteArea()
               return errCliSizeOverPDU;
         
            memcpy(Target, Source, Size);
-           Result=isoExchangeBuffer(0,IsoSize);
+           // IsoSize is recomputed at the top of every loop iteration before this call, so it
+           // is safe for ExchangeCorrelated to overwrite it with the actual response size.
+           Result = ExchangeCorrelated(IsoSize, expectedSeq, PduType_response, FrameDropsWrite, (int)sizeof(TS7ResHeader23));
 
            if (Result!=0) // 1St check : Iso result
                return Result;
-               
-           // check for expected response; drop stale frames if needed and configured
-           if (!s7_is_expected_resp(Answer, expectedSeq))
-           {
-               Result = s7_wait_expected_seq(this, expectedSeq, Answer, FrameDropsWrite);
-               if (Result != 0) return Result;
-           }
 
            Result=CpuError(SwapWord(Answer->Error)); // 2nd level global error
            if (Result==0)
            {
                const int parLen = SwapWord(Answer->ParLen);
-               if (parLen < (int)sizeof(TResFunWrite))
-                   return errCliInvalidPlcAnswer;
+               // TResFunWrite has a MaxVars-sized trailing array, but a single DBWrite response
+               // contains only FunWrite + ItemCount as parameters and one return-code data byte.
+               const int writeParamSize = 2;
+               if ((parLen != writeParamSize) ||
+                   (IsoSize < (int)ResHeaderSize23 + writeParamSize + 1))
+                   return InvalidPlcResponse();
 
+               // Bound the claimed DataLen both by what actually arrived (IsoSize, now the
+               // response size) and by the negotiated PDULength capacity - see ExchangeCorrelated.
                const int hdrDataLen = SwapWord(Answer->DataLen);
-               const int pduDataBudgetRaw = PDULength - (int)sizeof(TS7ResHeader23) - (int)sizeof(TResFunWrite);
+               const int actualDataBudget = IsoSize - (int)ResHeaderSize23 - parLen;
+               const int pduDataBudgetRaw = PDULength - (int)sizeof(TS7ResHeader23) - parLen;
                const int pduDataBudget = pduDataBudgetRaw > 0 ? pduDataBudgetRaw : 0;
-               // at least 1 byte (return code)
-               if (hdrDataLen < 1 || hdrDataLen > pduDataBudget)
-                   return errCliInvalidPlcAnswer;
+               // One requested item has exactly one return-code byte.
+               if (hdrDataLen != 1 || hdrDataLen > pduDataBudget || hdrDataLen > actualDataBudget)
+                   return InvalidPlcResponse();
 
                if (ResParams->ItemCount != 1)
-                   return errCliInvalidPlcAnswer;
+                   return InvalidPlcResponse();
                    
                // 2nd check : item error
                if (ResParams->Data[0] == 0xFF) // <-- 0xFF means Result OK
@@ -1726,6 +1775,7 @@ int TSnap7MicroClient::opReadSZL()
     pbyte               PDataFirst;
     pbyte               PDataNext;
     word                ID, Index;
+    word                expectedSeq;
     int                 IsoSize, DataSize, DataSZL, Result;
     bool                First, Done;
     bool                NoRoom = false;
@@ -1761,7 +1811,8 @@ int TSnap7MicroClient::opReadSZL()
             PDUH_out->P=0x32;                    // Always 0x32
             PDUH_out->PDUType=PduType_userdata;  // 0x07
             PDUH_out->AB_EX=0x0000;              // Always 0x0000
-            PDUH_out->Sequence=GetNextWord();    // AutoInc
+            expectedSeq=GetNextWord();           // AutoInc
+            PDUH_out->Sequence=expectedSeq;
             PDUH_out->ParLen=SwapWord(sizeof(TReqFunReadSZLFirst)); // 8 bytes params
             PDUH_out->DataLen=SwapWord(DataSize); // 8/4 bytes data
             // Fill Params
@@ -1790,7 +1841,8 @@ int TSnap7MicroClient::opReadSZL()
             PDUH_out->P=0x32;                    // Always 0x32
             PDUH_out->PDUType=PduType_userdata;  // 0x07
             PDUH_out->AB_EX=0x0000;              // Always 0x0000
-            PDUH_out->Sequence=GetNextWord();    // AutoInc
+            expectedSeq=GetNextWord();           // AutoInc
+            PDUH_out->Sequence=expectedSeq;
             PDUH_out->ParLen=SwapWord(sizeof(TReqFunReadSZLNext)); // 8 bytes params
             PDUH_out->DataLen=SwapWord(DataSize);// 8/4 bytes data
             // Fill Params
@@ -1813,10 +1865,25 @@ int TSnap7MicroClient::opReadSZL()
             IsoSize=sizeof(TS7ReqHeader)+sizeof(TReqFunReadSZLNext)+DataSize;
          //--------------------------------------------------> prepare next
         }
-        Result=isoExchangeBuffer(0,IsoSize);
+        // Information operations use the read frame-drop policy (see s7_micro_client.h).
+        // Each request built above carries its own fresh expectedSeq/IsoSize, so it is safe
+        // for ExchangeCorrelated to overwrite IsoSize with the actual response size.
+        Result = ExchangeCorrelated(IsoSize, expectedSeq, PduType_userdata, FrameDropsRead, (int)sizeof(TS7ResHeader17));
         // Get Data
         if (Result==0)
         {
+            // The SZL structs end in large capacity arrays. Only their fixed wire prefixes are
+            // required: 8 bytes before the copied SZL payload in the first response (including
+            // ID/Index), and 4 bytes in continuation responses.
+            const int DataPrefix = First ? 8 : 4;
+            const int ParLen = SwapWord(Answer->Header.ParLen);
+            const int HeaderDataLen = SwapWord(Answer->Header.DataLen);
+            const int MinSize = (int)ResHeaderSize17 + (int)sizeof(TS7Params7) + DataPrefix;
+            if ((ParLen != (int)sizeof(TS7Params7)) ||
+                (HeaderDataLen < DataPrefix) ||
+                (IsoSize < MinSize))
+                return InvalidPlcResponse();
+
             if (First)
             {
             //<------------------------------------------ get data first
@@ -1826,6 +1893,11 @@ int TSnap7MicroClient::opReadSZL()
                     {
                         // Gets Amount of this slice
                         DataSZL=SwapWord(ResDataFirst->DLen)-4;// Skips extra params (ID, Index ...)
+                        // Do not trust a claimed slice size beyond the S7 DataLen, bytes actually
+                        // received, or the fixed destination buffer.
+                        if (DataSZL<0 || DataSZL>HeaderDataLen-DataPrefix ||
+                            DataSZL>IsoSize-MinSize || Offset+(uintptr_t)DataSZL>sizeof(opData))
+                            return InvalidPlcResponse();
                         // Gets end of Sequence Flag
                         Done=(ResParams->resvd & 0xFF00) == 0; // Low order byte = 0x00 => the sequence is done
                         // Gets Unit's function sequence
@@ -1850,6 +1922,9 @@ int TSnap7MicroClient::opReadSZL()
                     {
                         // Gets Amount of this slice
                         DataSZL=SwapWord(ResDataNext->DLen);
+                        if (DataSZL<0 || DataSZL>HeaderDataLen-DataPrefix ||
+                            DataSZL>IsoSize-MinSize || Offset+(uintptr_t)DataSZL>sizeof(opData))
+                            return InvalidPlcResponse();
                         // Gets end  of Sequence Flag
                         Done=(ResParams->resvd & 0xFF00) == 0; // Low order byte = 0x00 => the sequence is done
                         // Gets Unit's function sequence
@@ -1874,6 +1949,8 @@ int TSnap7MicroClient::opReadSZL()
     // Check errors and adjust header
     if (Result==0)
     {
+        if (Offset < sizeof(SZL_HEADER))
+            return InvalidPlcResponse();
         // Adjust big endian header
         Header->LENTHDR=SwapWord(Header->LENTHDR);
         Header->N_DR   =SwapWord(Header->N_DR);
@@ -1967,7 +2044,8 @@ int TSnap7MicroClient::opGetDateTime()
     PDUH_out->P=0x32;                    // Always 0x32
     PDUH_out->PDUType=PduType_userdata;  // 0x07
     PDUH_out->AB_EX=0x0000;              // Always 0x0000
-    PDUH_out->Sequence=GetNextWord();    // AutoInc
+    word expectedSeq=GetNextWord();      // AutoInc
+    PDUH_out->Sequence=expectedSeq;
     PDUH_out->ParLen=SwapWord(sizeof(TReqFunDateTime));   // 8 bytes params
     PDUH_out->DataLen=SwapWord(sizeof(TReqDataGetDateTime)); // 4 bytes data
     // Fill params (mostly constants)
@@ -1983,11 +2061,19 @@ int TSnap7MicroClient::opGetDateTime()
     *ReqData =0x0000000A;
 
     IsoSize=sizeof(TS7ReqHeader)+sizeof(TReqFunDateTime)+sizeof(TReqDataGetDateTime);
-    Result=isoExchangeBuffer(0,IsoSize);
+    // Information operations use the read frame-drop policy (see s7_micro_client.h).
+    Result=ExchangeCorrelated(IsoSize, expectedSeq, PduType_userdata, FrameDropsRead, (int)sizeof(TS7ResHeader17));
 
     // Get Data
     if (Result==0)
     {
+        const int ParLen = SwapWord(Answer->ParLen);
+        const int HeaderDataLen = SwapWord(Answer->DataLen);
+        if ((ParLen != (int)sizeof(TS7Params7)) ||
+            (HeaderDataLen < (int)sizeof(TResDataGetTime)) ||
+            (IsoSize < (int)ResHeaderSize17 + ParLen + (int)sizeof(TResDataGetTime)))
+            return InvalidPlcResponse();
+
         if (ResParams->Err==0)
         {
             if (ResData->RetVal==0xFF) // <-- 0xFF means Result OK
@@ -2115,6 +2201,8 @@ int TSnap7MicroClient::opGetCpuInfo()
     Result    =opReadSZL();
     if (Result==0)
     {
+        if (opSize < 208)
+            return InvalidPlcResponse();
         memcpy(Info->ModuleTypeName,&opData[176],32);
         memcpy(Info->SerialNumber,&opData[142],24);
 		memcpy(Info->ASName,&opData[6],24);
@@ -2137,6 +2225,8 @@ int TSnap7MicroClient::opGetCpInfo()
     Result    =opReadSZL();
     if (Result==0)
     {
+        if (opSize < 18)
+            return InvalidPlcResponse();
         Info->MaxPduLengt=opData[6]*256+opData[7];
         Info->MaxConnections=opData[8]*256+opData[9];
         Info->MaxMpiRate=DWordAt(&opData[10]);

@@ -290,11 +290,16 @@ int TIsoTcpSocket::isoSendBuffer(void *Data, int Size)
 //---------------------------------------------------------------------------
 int TIsoTcpSocket::isoRecvBuffer(void *Data, int & Size)
 {
+    return isoRecvBuffer(Data, Size, SysGetTick());
+}
+//---------------------------------------------------------------------------
+int TIsoTcpSocket::isoRecvBuffer(void *Data, int & Size, longword Start)
+{
 	int Result;
 
     ClrIsoError();
 	Size =0;
-	Result =isoRecvPDU(&PDU);
+	Result =isoRecvPDU(&PDU, Start);
 	if (Result==0)
 	{
 		Size =PDUSize( &PDU )-DataHeaderSize;
@@ -372,18 +377,17 @@ int TIsoTcpSocket::isoSendPDU(PIsoDataPDU Data)
     return Result;
 }
 //------------------------------------------------------------------------------
-int TIsoTcpSocket::isoRecvFragment(void *From, int Max, int &Size, bool &EoT)
+int TIsoTcpSocket::isoRecvFragment(void *From, int Max, int &Size, bool &EoT, longword Start)
 {
 	int DataLength;
-	longword Start;
 
 	Size =0;
 	EoT =false;
     byte PDUType;
     ClrIsoError();
-	// TPKT header and payload share one deadline : a slow-but-answering peer must not get
-	// a fresh RecvTimeout for each sub-read of the same fragment.
-	Start = SysGetTick();
+	// TPKT header and payload share the caller-supplied deadline : a slow-but-answering peer
+	// must not get a fresh RecvTimeout for each sub-read of the same fragment, nor for each
+	// fragment of the same logical PDU (see isoRecvPDU).
 	// header is received always from beginning
 	RecvPacket(&PDU, DataHeaderSize, Start); // TPKT + COPT_DT
 	if (LastTcpError==0)
@@ -451,6 +455,11 @@ int TIsoTcpSocket::isoRecvFragment(void *From, int Max, int &Size, bool &EoT)
 //------------------------------------------------------------------------------
 int TIsoTcpSocket::isoRecvPDU(PIsoDataPDU Data)
 {
+    return isoRecvPDU(Data, SysGetTick());
+}
+//---------------------------------------------------------------------------
+int TIsoTcpSocket::isoRecvPDU(PIsoDataPDU Data, longword Start)
+{
 	int Result;
 	int Size;
 	pbyte pData;
@@ -470,7 +479,9 @@ int TIsoTcpSocket::isoRecvPDU(PIsoDataPDU Data)
 		max =IsoPayload_Size-Offset; // Maximum packet allowed
 		if (max>0)
 		{
-			Result =isoRecvFragment(pData, max, Received, Complete);
+			// All fragments of this logical PDU share Start, so a multi-fragment response
+			// consumes one RecvTimeout budget in total, not one per fragment.
+			Result =isoRecvFragment(pData, max, Received, Complete, Start);
 			if((Result==0) &&  !Complete)
 			{
 				++NumParts;

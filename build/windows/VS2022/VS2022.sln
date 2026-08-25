@@ -9,6 +9,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "recv_tests", "..\VS2022Test
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "send_connect_tests", "..\VS2022Tests\send_connect_tests.vcxproj", "{675BB9BB-596A-4D09-9C2F-8684FC67CD0E}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "s7_correlation_tests", "..\VS2022Tests\s7_correlation_tests.vcxproj", "{A1E5F9D2-3C7B-4E1A-9F0D-2B6C8E4A5D31}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -37,6 +39,12 @@ Global
 		{675BB9BB-596A-4D09-9C2F-8684FC67CD0E}.Release|x64.ActiveCfg = Release|x64
 		{675BB9BB-596A-4D09-9C2F-8684FC67CD0E}.Release|x64.Build.0 = Release|x64
 		{675BB9BB-596A-4D09-9C2F-8684FC67CD0E}.Release|x86.ActiveCfg = Release|x64
+		{A1E5F9D2-3C7B-4E1A-9F0D-2B6C8E4A5D31}.Debug|x64.ActiveCfg = Debug|x64
+		{A1E5F9D2-3C7B-4E1A-9F0D-2B6C8E4A5D31}.Debug|x64.Build.0 = Debug|x64
+		{A1E5F9D2-3C7B-4E1A-9F0D-2B6C8E4A5D31}.Debug|x86.ActiveCfg = Debug|x64
+		{A1E5F9D2-3C7B-4E1A-9F0D-2B6C8E4A5D31}.Release|x64.ActiveCfg = Release|x64
+		{A1E5F9D2-3C7B-4E1A-9F0D-2B6C8E4A5D31}.Release|x64.Build.0 = Release|x64
+		{A1E5F9D2-3C7B-4E1A-9F0D-2B6C8E4A5D31}.Release|x86.ActiveCfg = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

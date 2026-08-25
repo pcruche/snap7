@@ -30,6 +30,7 @@ TSnap7Peer::TSnap7Peer()
 {
     PDUH_out=PS7ReqHeader(&PDU.Payload);
     PDURequest=480; // Our request, FPDULength will contain the CPU answer
+    PDULength=0;    // Only valid after a successful NegotiatePDULength
     LastError=0;
 	cntword = 0;
     Destroying = false;
@@ -66,17 +67,22 @@ word TSnap7Peer::GetNextWord()
 int TSnap7Peer::NegotiatePDULength( )
 {
     int Result, IsoSize = 0;
+    word ExpectedSeq;
     PReqFunNegotiateParams ReqNegotiate;
     PResFunNegotiateParams ResNegotiate;
     PS7ResHeader23 Answer;
     ClrError();
+    // A reconnect must not retain a value negotiated on an earlier connection when the new
+    // response is absent or malformed.
+    PDULength = 0;
     // Setup Pointers
     ReqNegotiate = PReqFunNegotiateParams(pbyte(PDUH_out) + sizeof(TS7ReqHeader));
     // Header
     PDUH_out->P        = 0x32;            // Always $32
     PDUH_out->PDUType  = PduType_request; // $01
     PDUH_out->AB_EX    = 0x0000;          // Always $0000
-    PDUH_out->Sequence = GetNextWord();   // AutoInc
+    ExpectedSeq        = GetNextWord();   // AutoInc
+    PDUH_out->Sequence = ExpectedSeq;
     PDUH_out->ParLen   = SwapWord(sizeof(TReqFunNegotiateParams)); // 8 bytes
     PDUH_out->DataLen  = 0x0000;
     // Params
@@ -86,16 +92,43 @@ int TSnap7Peer::NegotiatePDULength( )
     ReqNegotiate->ParallelJobs_2 = 0x0100;
     ReqNegotiate->PDULength = SwapWord(PDURequest);
     IsoSize = sizeof( TS7ReqHeader ) + sizeof( TReqFunNegotiateParams );
-    Result = isoExchangeBuffer(NULL, IsoSize);
-    if ((Result == 0) && (IsoSize == int(sizeof(TS7ResHeader23) + sizeof(TResFunNegotiateParams))))
+    // Negotiation happens on a fresh TCP connection - no request was ever sent on it before,
+    // so no stale frame can be in flight; still, the response header/size/sequence must be
+    // validated within one deadline before PDULength is trusted (see s7_micro_client
+    // ExchangeCorrelated for the same contract on later, in-session exchanges).
+    Result = isoSendBuffer(NULL, IsoSize);
+    if (Result == 0)
     {
-        // Setup pointers
-        Answer = PS7ResHeader23(&PDU.Payload);
-        ResNegotiate = PResFunNegotiateParams(pbyte(Answer) + sizeof(TS7ResHeader23));
-        if ( Answer->Error != 0 )
-	    Result = SetError(errNegotiatingPDU);
-        if ( Result == 0 )
-	    PDULength = SwapWord(ResNegotiate->PDULength);
+        int RecvSize = 0;
+        Result = isoRecvBuffer(NULL, RecvSize, SysGetTick());
+        if (Result == 0)
+        {
+            if (RecvSize != int(sizeof(TS7ResHeader23) + sizeof(TResFunNegotiateParams)))
+            {
+                CloseOnError();
+                Result = SetError(errNegotiatingPDU);
+            }
+            else
+            {
+                // Setup pointers
+                Answer = PS7ResHeader23(&PDU.Payload);
+                ResNegotiate = PResFunNegotiateParams(pbyte(Answer) + sizeof(TS7ResHeader23));
+                if ((Answer->P != 0x32) ||
+                    (Answer->PDUType != PduType_response) ||
+                    (Answer->Sequence != ExpectedSeq) ||
+                    (SwapWord(Answer->ParLen) != sizeof(TResFunNegotiateParams)) ||
+                    (SwapWord(Answer->DataLen) != 0) ||
+                    (ResNegotiate->FunNegotiate != pduNegotiate))
+                {
+                    CloseOnError();
+                    Result = SetError(errNegotiatingPDU);
+                }
+                else if (Answer->Error != 0)
+                    Result = SetError(errNegotiatingPDU);
+                else
+                    PDULength = SwapWord(ResNegotiate->PDULength);
+            }
+        }
     }
     return Result;
 }
