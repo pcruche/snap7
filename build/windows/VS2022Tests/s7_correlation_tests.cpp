@@ -72,6 +72,7 @@ namespace
 
         auto last_expected_sequence() const -> word { return LastExpectedSequence; }
         auto last_actual_sequence() const -> word { return LastActualSequence; }
+        auto last_frame_drops() const -> word { return LastFrameDrops; }
     };
 
     // Builds one complete TPKT+COTP_DT S7 response frame carrying just the common response
@@ -237,6 +238,7 @@ namespace
         check(result == 0, "expected response accepted immediately");
         check(IsoSize == HDR23, "IsoSize is overwritten with the actual received payload size");
         check(c.Connected == true, "connection stays up after a clean exchange");
+        check(c.last_frame_drops() == 0, "p_u16_LastFrameDrops is zero when nothing was dropped");
     }
 
     auto test_one_stale_then_expected() -> void
@@ -264,6 +266,8 @@ namespace
         check(c.Connected == true, "connection stays up");
         check(c.last_expected_sequence() == 0x2222 && c.last_actual_sequence() == 0x0001,
             "the exact expected/actual stale sequence pair remains exposed for diagnostics");
+        check(c.last_frame_drops() == 1,
+            "p_u16_LastFrameDrops reflects the one stale frame even though the exchange succeeded");
     }
 
     auto test_exact_budget_then_expected() -> void
@@ -287,6 +291,7 @@ namespace
         server.join();
 
         check(result == 0, "exactly N stale frames with budget N still succeeds");
+        check(c.last_frame_drops() == N, "p_u16_LastFrameDrops reflects all N dropped frames on success");
     }
 
     auto test_budget_plus_one_fails() -> void
@@ -311,6 +316,8 @@ namespace
 
         check(result == (int)errCliInvalidPlcAnswer, "N+1 stale frames against a budget of N fails");
         check(c.Connected == false, "the socket is force-closed once the drop budget is exhausted");
+        check(c.last_frame_drops() == N + 1,
+            "p_u16_LastFrameDrops reflects the drop count on the failing exchange too");
     }
 
     // A stale frame that arrives quickly must not grant the wait for the *next* frame a fresh

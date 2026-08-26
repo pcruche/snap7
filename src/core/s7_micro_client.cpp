@@ -63,6 +63,7 @@ int TSnap7MicroClient::ExchangeCorrelated(int &IsoSize, word ExpectedSeq, byte E
     word Drops = 0;
     LastExpectedSequence = ExpectedSeq;
     LastActualSequence = ExpectedSeq;
+    LastFrameDrops = 0;
     for (;;)
     {
         int RecvSize = 0;
@@ -88,6 +89,7 @@ int TSnap7MicroClient::ExchangeCorrelated(int &IsoSize, word ExpectedSeq, byte E
         if (Hdr->Sequence == ExpectedSeq)
         {
             IsoSize = RecvSize;
+            LastFrameDrops = Drops;
             return 0;
         }
 
@@ -100,6 +102,7 @@ int TSnap7MicroClient::ExchangeCorrelated(int &IsoSize, word ExpectedSeq, byte E
         ++Drops;
         if (Drops > MaxDrops)
         {
+            LastFrameDrops = Drops;
             CloseOnError();
             return errCliInvalidPlcAnswer;
         }
@@ -125,6 +128,7 @@ TSnap7MicroClient::TSnap7MicroClient()
     FrameDropsWrite = 0; // by default no frame drops
     LastExpectedSequence = 0;
     LastActualSequence = 0;
+    LastFrameDrops = 0;
 	memset(&Job,0,sizeof(TSnap7Job));
 }
 //---------------------------------------------------------------------------
@@ -2931,6 +2935,9 @@ int TSnap7MicroClient::GetParam(int ParamNumber, void *pValue)
     case p_i32_ConnTimeout:
         *Pint32_t(pValue)=ConnTimeout;
         break;
+    case p_u16_LastFrameDrops:
+        *Puint16_t(pValue)=LastFrameDrops;
+        break;
 	default: return errCliInvalidParamNumber;
     }
     return 0;
@@ -2979,6 +2986,8 @@ int TSnap7MicroClient::SetParam(int ParamNumber, void *pValue)
     case p_i32_ConnTimeout:
         ConnTimeout=*Pint32_t(pValue);
         break;
+    case p_u16_LastFrameDrops:
+        return errCliCannotChangeParam; // read-only: last-exchange telemetry, not a setting
 
 	default: return errCliInvalidParamNumber;
     }

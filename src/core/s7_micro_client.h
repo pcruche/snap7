@@ -304,6 +304,10 @@ protected:
     // the exact mismatch without changing the C API or wrapper ABI.
     word LastExpectedSequence;
     word LastActualSequence;
+    // Number of complete-but-stale frames discarded by the most recent ExchangeCorrelated()
+    // call, win or lose. Exposed read-only via p_u16_LastFrameDrops so a caller can tell how
+    // often frame desync is happening even on an operation that ultimately succeeded.
+    word LastFrameDrops;
     word ConnectionType;
     longword JobStart;
     TSnap7Job Job;

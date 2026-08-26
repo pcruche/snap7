@@ -173,6 +173,9 @@ const int p_u32_KeepAliveTime   = 15;
 const int p_u16_FrameDropsRead = 16;
 const int p_u16_FrameDropsWrite = 17;
 const int p_i32_ConnTimeout    = 18;
+// Read-only: see release/wrappers/c-cpp/snap7.h for the full description. Keep this and the
+// public wrapper copy numerically identical.
+const int p_u16_LastFrameDrops = 19;
 
 // Bool param is passed as int32_t : 0->false, 1->true
 // String param (only set) is passed as pointer

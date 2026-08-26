@@ -224,8 +224,13 @@ const int p_u32_KeepAliveTime   = 15;
 const int p_u16_FrameDropsRead  = 16;
 const int p_u16_FrameDropsWrite = 17;
 const int p_i32_ConnTimeout     = 18;
+// Read-only: number of complete-but-stale frames the most recent correlated exchange
+// (read or write) discarded before matching the expected sequence, win or lose. Query it
+// right after a Cli_DBRead/Cli_DBWrite/Cli_GetPlcDateTime/Cli_GetCpuInfo/Cli_GetCpInfo call
+// to see how much frame desync happened even on an operation that ultimately succeeded.
+const int p_u16_LastFrameDrops  = 19;
 
-// Client/Partner Job status 
+// Client/Partner Job status
 const int JobComplete           = 0;
 const int JobPending            = 1;
 
