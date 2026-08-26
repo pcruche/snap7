@@ -9,18 +9,16 @@
 |  the Free Software Foundation, either version 3 of the License, or           |
 |  (at your option) any later version.                                         |
 |=============================================================================*/
-// Deliberately separate from snap7_libmain.cpp.  This DLL is a PLS-private,
-// synchronous subset; the normal full Snap7 DLL remains source-compatible with
-// upstream and continues to use TSnap7Client and its async worker machinery.
+// This is the PLS-private, synchronous Snap7 entry point.
 
 #include "s7_micro_client.h"
-#include "s7_text.h" // errLibInvalidObject is part of the established C API contract.
 
 #ifndef SNAP7_PLS_MINIMAL
 #error SNAP7_PLS_MINIMAL must be defined for the PLS-minimal target.
 #endif
 
 typedef uintptr_t S7Object;
+constexpr int errLibInvalidObject = -2;
 
 namespace
 {
