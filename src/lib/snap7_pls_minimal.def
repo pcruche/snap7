@@ -1,0 +1,14 @@
+; PLS-private synchronous client ABI.  Keep this list in lockstep with
+; PLS/thirdparty/snap7-manifest.json's flavor=pls-minimal contract.
+EXPORTS
+  Cli_Create
+  Cli_Destroy
+  Cli_ConnectTo
+  Cli_GetParam
+  Cli_SetParam
+  Cli_GetPduLength
+  Cli_DBRead
+  Cli_DBWrite
+  Cli_GetPlcDateTime
+  Cli_GetCpuInfo
+  Cli_GetCpInfo
