@@ -628,6 +628,57 @@ namespace
         check(c.PDULength == 0, "failed negotiation does not retain an old/uninitialized PDULength");
         check(c.Connected == false, "malformed negotiation invalidates the connection");
     }
+
+    auto test_unusable_pdu_negotiation_is_rejected() -> void
+    {
+        for (word pdu_length : { 0, 28, 481 })
+        {
+            loopback_peer peer;
+            test_client c;
+            std::thread server([&]
+            {
+                peer.accept_one();
+                serve_iso_connect(peer);
+                word seq = request_sequence(recv_tpkt(peer));
+                peer.send_bytes(build_s7_response(PDU_RESPONSE, seq, negotiate_params(pdu_length), {}));
+            });
+
+            configure_full_connect(c, peer);
+            int result = c.ConnectTo("127.0.0.1", 0, 2);
+            server.join();
+            check(result == (int)errNegotiatingPDU, "unusable PDU negotiation is rejected");
+            check(c.PDULength == 0, "unusable negotiation leaves PDULength unset");
+            check(!c.Connected, "unusable negotiation leaves the client disconnected");
+
+            byte data{};
+            check(c.DBRead(1002, 0, 1, &data) == (int)errNegotiatingPDU,
+                "DB read after failed negotiation reports a missing session");
+            check(c.DBWrite(1002, 0, 1, &data) == (int)errNegotiatingPDU,
+                "DB write after failed negotiation reports a missing session");
+        }
+    }
+
+    auto test_plc_size_refusal_retains_pdu_size_error() -> void
+    {
+        loopback_peer peer;
+        test_client c;
+        std::thread server([&]
+        {
+            peer.accept_one();
+            word seq = request_sequence(recv_tpkt(peer));
+            auto frame = build_s7_response(PDU_RESPONSE, seq, {}, {});
+            // Error is the last word of the 12-byte response header, after the 7-byte TPKT/COTP header.
+            put_be_word(frame, 17, Code7DataOverPDU);
+            peer.send_bytes(frame);
+        });
+
+        check(c.connect_raw(peer) == 0, "size-refusal raw connect succeeds");
+        c.PDULength = 480;
+        byte data{};
+        int result = c.DBRead(1002, 0, 1, &data);
+        server.join();
+        check(result == (int)errCliSizeOverPDU, "a size refusal from the PLC retains the PDU size error");
+    }
 }
 
 int main()
@@ -651,6 +702,8 @@ int main()
     run("GetCpInfo uses response correlation", test_cp_info_uses_correlation);
     run("valid PDU negotiation validates and initializes PDULength", test_pdu_negotiation_validates_and_initializes_length);
     run("malformed PDU negotiation clears length and connection", test_bad_pdu_negotiation_clears_length_and_connection);
+    run("unusable PDU negotiation is rejected", test_unusable_pdu_negotiation_is_rejected);
+    run("PLC PDU size refusal retains its error", test_plc_size_refusal_retains_pdu_size_error);
 
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

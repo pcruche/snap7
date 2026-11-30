@@ -139,6 +139,11 @@ TSnap7MicroClient::~TSnap7MicroClient()
 //---------------------------------------------------------------------------
 int TSnap7MicroClient::opReadArea()
 {
+    if (!Connected || PDULength == 0)
+    {
+        return errNegotiatingPDU;
+    }
+
      PReqFunReadParams ReqParams;
      PResFunReadParams ResParams;
      PS7ResHeader23    Answer;
@@ -303,6 +308,11 @@ int TSnap7MicroClient::opReadArea()
 //---------------------------------------------------------------------------
 int TSnap7MicroClient::opWriteArea()
 {
+    if (!Connected || PDULength == 0)
+    {
+        return errNegotiatingPDU;
+    }
+
      PReqFunWriteParams   ReqParams;
      PReqFunWriteDataItem ReqData;  // only 1 item for WriteArea Function
      PResFunWrite         ResParams;

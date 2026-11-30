@@ -72,9 +72,6 @@ int TSnap7Peer::NegotiatePDULength( )
     PResFunNegotiateParams ResNegotiate;
     PS7ResHeader23 Answer;
     ClrError();
-    // A reconnect must not retain a value negotiated on an earlier connection when the new
-    // response is absent or malformed.
-    PDULength = 0;
     // Setup Pointers
     ReqNegotiate = PReqFunNegotiateParams(pbyte(PDUH_out) + sizeof(TS7ReqHeader));
     // Header
@@ -123,10 +120,22 @@ int TSnap7Peer::NegotiatePDULength( )
                     CloseOnError();
                     Result = SetError(errNegotiatingPDU);
                 }
-                else if (Answer->Error != 0)
-                    Result = SetError(errNegotiatingPDU);
                 else
-                    PDULength = SwapWord(ResNegotiate->PDULength);
+                {
+                    const int negotiated = SwapWord(ResNegotiate->PDULength);
+                    // A DB write needs room for one byte after the request headers.
+                    const int minPduLength = sizeof(TS7ReqHeader) + 2 + sizeof(TReqFunWriteItem) + 4 + 1;
+                    const int maxPduLength = IsoPayload_Size - DataHeaderSize;
+                    if (Answer->Error != 0 || negotiated < minPduLength ||
+                        negotiated > PDURequest || negotiated > maxPduLength)
+                    {
+                        Result = SetError(errNegotiatingPDU);
+                    }
+                    else
+                    {
+                        PDULength = negotiated;
+                    }
+                }
             }
         }
     }
@@ -135,6 +144,7 @@ int TSnap7Peer::NegotiatePDULength( )
 //---------------------------------------------------------------------------
 void TSnap7Peer::PeerDisconnect( )
 {
+    PDULength = 0;
     ClrError();
     isoDisconnect(true);
 }
@@ -143,6 +153,7 @@ int TSnap7Peer::PeerConnect( )
 {
     int Result;
 
+    PDULength = 0;
     ClrError();
 	Result = isoConnect();
 	if (Result == 0)
