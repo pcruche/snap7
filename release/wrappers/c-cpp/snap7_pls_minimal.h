@@ -41,7 +41,7 @@ constexpr longword errCliInvalidPassword = 0x01E00000, errCliNoPasswordToSetOrCl
 constexpr longword errCliJobTimeout = 0x02000000, errCliPartialDataRead = 0x02100000;
 constexpr longword errCliBufferTooSmall = 0x02200000, errCliFunctionRefused = 0x02300000;
 constexpr longword errCliDestroying = 0x02400000, errCliInvalidParamNumber = 0x02500000;
-constexpr longword errCliCannotChangeParam = 0x02600000;
+constexpr longword errCliCannotChangeParam = 0x02600000, errCliSessionClosed = 0x02700000;
 
 // Only parameters consumed by sps-manager and sps-diag are part of this ABI.
 const int p_u16_RemotePort = 2;

@@ -47,6 +47,8 @@ protected:
     void ClrError();
 public:
     int LastError;
+    // ISO and TCP error that closed the socket during a job; zero while connected or after a deliberate disconnect.
+    int ClosedCause;
     int PDULength;
     int PDURequest;
     TSnap7Peer();

@@ -32,6 +32,7 @@ TSnap7Peer::TSnap7Peer()
     PDURequest=480; // Our request, FPDULength will contain the CPU answer
     PDULength=0;    // Only valid after a successful NegotiatePDULength
     LastError=0;
+    ClosedCause=0;
 	cntword = 0;
     Destroying = false;
 }
@@ -145,6 +146,7 @@ int TSnap7Peer::NegotiatePDULength( )
 void TSnap7Peer::PeerDisconnect( )
 {
     PDULength = 0;
+    ClosedCause = 0;
     ClrError();
     isoDisconnect(true);
 }
@@ -154,6 +156,7 @@ int TSnap7Peer::PeerConnect( )
     int Result;
 
     PDULength = 0;
+    ClosedCause = 0;
     ClrError();
 	Result = isoConnect();
 	if (Result == 0)

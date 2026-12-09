@@ -69,6 +69,7 @@ const longword errCliFunctionRefused        = 0x02300000;
 const longword errCliDestroying             = 0x02400000;
 const longword errCliInvalidParamNumber     = 0x02500000;
 const longword errCliCannotChangeParam      = 0x02600000;
+const longword errCliSessionClosed          = 0x02700000;
 
 const time_t DeltaSecs = 441763200; // Seconds between 1970/1/1 (C time base) and 1984/1/1 (Siemens base)
 

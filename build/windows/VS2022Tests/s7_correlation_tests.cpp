@@ -658,6 +658,45 @@ namespace
         }
     }
 
+    auto test_closed_session_reports_its_cause() -> void
+    {
+        loopback_peer peer;
+        test_client c;
+        c.RecvTimeout = 200;
+        std::thread server([&]
+        {
+            peer.accept_one();
+            serve_iso_connect(peer);
+            word seq = request_sequence(recv_tpkt(peer));
+            peer.send_bytes(build_s7_response(PDU_RESPONSE, seq, negotiate_params(), {}));
+            recv_tpkt(peer); // the DB read that is never answered
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        });
+
+        configure_full_connect(c, peer);
+        check(c.ConnectTo("127.0.0.1", 0, 2) == 0, "closed-session connect succeeds");
+
+        byte data{};
+        int first = c.DBRead(1002, 0, 1, &data);
+        server.join();
+        longword const tcp_mask = 0x0000FFFF;
+        check(first != 0 && (first & tcp_mask) != 0, "the unanswered read fails with a TCP error");
+        check(!c.Connected, "the timeout closes the socket");
+
+        int read = c.DBRead(1002, 0, 1, &data);
+        check((read & errCliMask) == errCliSessionClosed, "a read on the closed session reports a closed session");
+        check((read & tcp_mask) == (first & tcp_mask), "a read on the closed session keeps the TCP error of the timeout");
+
+        int write = c.DBWrite(1002, 0, 1, &data);
+        check((write & errCliMask) == errCliSessionClosed, "a write on the closed session reports a closed session");
+        check((write & tcp_mask) == (first & tcp_mask), "a write on the closed session keeps the TCP error of the timeout");
+
+        check(c.DBRead(1002, 0, 0, &data) == (int)errCliInvalidParams,
+            "invalid parameters are reported before the closed session");
+
+        c.Disconnect();
+        check(c.ClosedCause == 0, "a deliberate disconnect clears the remembered cause");
+    }
     auto test_plc_size_refusal_retains_pdu_size_error() -> void
     {
         loopback_peer peer;
@@ -703,6 +742,7 @@ int main()
     run("valid PDU negotiation validates and initializes PDULength", test_pdu_negotiation_validates_and_initializes_length);
     run("malformed PDU negotiation clears length and connection", test_bad_pdu_negotiation_clears_length_and_connection);
     run("unusable PDU negotiation is rejected", test_unusable_pdu_negotiation_is_rejected);
+    run("closed session reports the cause that closed it", test_closed_session_reports_its_cause);
     run("PLC PDU size refusal retains its error", test_plc_size_refusal_retains_pdu_size_error);
 
     std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

@@ -139,11 +139,6 @@ TSnap7MicroClient::~TSnap7MicroClient()
 //---------------------------------------------------------------------------
 int TSnap7MicroClient::opReadArea()
 {
-    if (!Connected || PDULength == 0)
-    {
-        return errNegotiatingPDU;
-    }
-
      PReqFunReadParams ReqParams;
      PResFunReadParams ResParams;
      PS7ResHeader23    Answer;
@@ -170,6 +165,18 @@ int TSnap7MicroClient::opReadArea()
      // Second check : transport size
 	 if ((Job.WordLen==S7WLBit) && (Job.Amount>1))
         return errCliInvalidTransportSize;
+
+     // Without a negotiated PDU length the session was never established; a negotiated session whose socket
+     // is closed reports the cause that closed it.
+     if (PDULength == 0)
+     {
+        return errNegotiatingPDU;
+     }
+     if (!Connected)
+     {
+        return errCliSessionClosed | ClosedCause;
+     }
+
      // Request Params size
      RPSize    =sizeof(TReqFunReadItem)+2; // 1 item + FunRead + ItemsCount
      // Setup pointers (note : PDUH_out and PDU.Payload are the same pointer)
@@ -308,11 +315,6 @@ int TSnap7MicroClient::opReadArea()
 //---------------------------------------------------------------------------
 int TSnap7MicroClient::opWriteArea()
 {
-    if (!Connected || PDULength == 0)
-    {
-        return errNegotiatingPDU;
-    }
-
      PReqFunWriteParams   ReqParams;
      PReqFunWriteDataItem ReqData;  // only 1 item for WriteArea Function
      PResFunWrite         ResParams;
@@ -342,6 +344,17 @@ int TSnap7MicroClient::opWriteArea()
      // Second check : transport size
 	 if ((Job.WordLen==S7WLBit) && (Job.Amount>1))
         return errCliInvalidTransportSize;
+
+     // Without a negotiated PDU length the session was never established; a negotiated session whose socket
+     // is closed reports the cause that closed it.
+     if (PDULength == 0)
+     {
+        return errNegotiatingPDU;
+     }
+     if (!Connected)
+     {
+        return errCliSessionClosed | ClosedCause;
+     }
 
      RHSize =sizeof(TS7ReqHeader)+    // Request header
              2+                       // FunWrite+ItemCount (of TReqFunWriteParams)
@@ -2760,6 +2773,7 @@ int TSnap7MicroClient::SubBlockToBlock(int SBB)
 //---------------------------------------------------------------------------
 int TSnap7MicroClient::PerformOperation()
 {
+    const bool WasConnected = Connected;
     ClrError();
     int Operation=Job.Op;
     switch(Operation)
@@ -2852,6 +2866,11 @@ int TSnap7MicroClient::PerformOperation()
              Job.Result=opClearPassword();
              break;
     }
+   // A job that ends with the socket closed leaves its cause behind: the next job starts with ClrError.
+   if (WasConnected && !Connected)
+   {
+      ClosedCause = LastIsoError | LastTcpError;
+   }
    Job.Time =SysGetTick()-JobStart;
    Job.Pending=false;
    return SetError(Job.Result);
